@@ -82,7 +82,8 @@ void main() {
 
   group('dual PC', () {
     setUp(() async {
-      await container.connectRoom();
+      // this group drives two peer connections, whatever mode the run picks
+      await container.connectRoom(singlePeerConnection: false);
       listen();
     });
 
@@ -246,7 +247,9 @@ void main() {
     }
 
     test('a publisher that fails and then connects during a full reconnect re-joins once', () async {
-      final connected = container.connectRoom(connectOptions: const ConnectOptions(singlePeerConnection: true));
+      // the test answers the offers itself
+      container.autoAnswerOffers = false;
+      final connected = container.connectRoom(singlePeerConnection: true);
       await answerNextOffer(0);
       await connected;
       expect(container.engine.subscriber, isNull, reason: 'expected one peer connection');
