@@ -66,7 +66,9 @@ class LiveKitPlugin : FlutterPlugin, MethodCallHandler {
     channel = MethodChannel(flutterPluginBinding.binaryMessenger, "livekit_client")
     channel.setMethodCallHandler(this)
     binaryMessenger = flutterPluginBinding.binaryMessenger
-    audioSwitchManager = LKAudioSwitchManager(flutterPluginBinding.applicationContext)
+    audioSwitchManager = LKAudioSwitchManager(flutterPluginBinding.applicationContext) { devices ->
+      mainHandler.post { channel.invokeMethod("onAndroidAudioOutputDevices", devices) }
+    }
     audioDeviceModuleExecutor?.shutdown()
     audioDeviceModuleExecutor = Executors.newSingleThreadExecutor()
   }
@@ -461,6 +463,16 @@ class LiveKitPlugin : FlutterPlugin, MethodCallHandler {
 
       "stopAndroidAudioSession" -> {
         audioSwitchManager?.stop()
+        result.success(null)
+      }
+
+      "selectAndroidAudioOutputDevice" -> {
+        val type = call.argument<String>("type")
+        if (type == null) {
+          result.error("INVALID_ARGUMENT", "type is required", null)
+          return
+        }
+        audioSwitchManager?.selectOutputDevice(type, call.argument<String>("name"))
         result.success(null)
       }
 
