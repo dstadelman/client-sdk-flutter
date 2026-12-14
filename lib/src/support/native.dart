@@ -239,6 +239,21 @@ class Native {
     }
   }
 
+  /// Route Android audio output to the available device of [type] (an
+  /// `AudioOutputDeviceType` name), the one named [name] when several share
+  /// the type.
+  @internal
+  static Future<void> selectAndroidAudioOutputDevice({required String type, String? name}) async {
+    try {
+      await channel.invokeMethod<void>(
+        'selectAndroidAudioOutputDevice',
+        <String, dynamic>{'type': type, 'name': name},
+      );
+    } catch (error) {
+      logger.warning('selectAndroidAudioOutputDevice did throw $error');
+    }
+  }
+
   /// Enable or disable LiveKit's automatic iOS audio-session management from
   /// native WebRTC audio-engine lifecycle callbacks.
   ///
@@ -445,6 +460,14 @@ class Native {
             isPlayoutEnabled: args['isPlayoutEnabled'] == true,
             isRecordingEnabled: args['isRecordingEnabled'] == true,
           );
+        }
+        return null;
+      case 'onAndroidAudioOutputDevices':
+        final args = call.arguments;
+        if (args is List) {
+          AudioManager.instance.handleAudioOutputDevices([
+            for (final entry in args) ?AudioOutputDevice.fromMap(entry),
+          ]);
         }
         return null;
       default:

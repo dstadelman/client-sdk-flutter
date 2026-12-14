@@ -24,12 +24,14 @@ import '../support/platform.dart';
 import 'android_audio_session_adapter.dart';
 import 'audio_engine_availability.dart';
 import 'audio_engine_error.dart';
+import 'audio_output_device.dart';
 import 'audio_processing_state.dart';
 import 'audio_session.dart';
 import 'audio_session_policy.dart';
 import 'microphone_mute_mode.dart';
 
 export 'audio_engine_availability.dart';
+export 'audio_output_device.dart';
 export 'microphone_mute_mode.dart';
 
 /// Snapshot of the WebRTC audio engine's playout/recording state.
@@ -85,6 +87,9 @@ class AudioManager {
   bool _isPlayoutEnabled = false;
   bool _isRecordingEnabled = false;
   final StreamController<AudioEngineState> _audioEngineStateController = StreamController<AudioEngineState>.broadcast();
+  List<AudioOutputDevice> _audioOutputDevices = const [];
+  final StreamController<List<AudioOutputDevice>> _audioOutputDevicesController =
+      StreamController<List<AudioOutputDevice>>.broadcast();
 
   AudioSessionOptions get options => _options;
   AudioSessionManagementMode get managementMode => _managementMode;
@@ -113,6 +118,22 @@ class AudioManager {
   @experimental
   Stream<AudioEngineState> get audioEngineStateStream => _audioEngineStateController.stream;
 
+  /// The output devices LiveKit can route audio to on Android, with the one
+  /// in use marked [AudioOutputDevice.isSelected]. Empty while LiveKit's
+  /// Android audio session is not active, and on other platforms: on iOS the
+  /// system's route picker (`AVRoutePickerView`) lists and selects routes.
+  ///
+  /// Experimental: this API may change in a future release.
+  @experimental
+  List<AudioOutputDevice> get audioOutputDevices => _audioOutputDevices;
+
+  /// A broadcast stream of [audioOutputDevices], each time a device comes or
+  /// goes, or the selection changes (Android).
+  ///
+  /// Experimental: this API may change in a future release.
+  @experimental
+  Stream<List<AudioOutputDevice>> get audioOutputDevicesStream => _audioOutputDevicesController.stream;
+
   // externalCallSystem keeps engine-driven configuration (like automatic) but
   // the native side never activates/deactivates the session.
   bool get _isAutomaticConfigurationEnabled => _managementMode != AudioSessionManagementMode.manual;
@@ -128,6 +149,36 @@ class AudioManager {
     _forceSpeakerOutput = false;
     _isPlayoutEnabled = false;
     _isRecordingEnabled = false;
+    _audioOutputDevices = const [];
+  }
+
+  /// Invoked from native with the Android output devices, each time a device
+  /// comes or goes or the selection changes, and with none when the session
+  /// stops.
+  @internal
+  void handleAudioOutputDevices(List<AudioOutputDevice> devices) {
+    _audioOutputDevices = List.unmodifiable(devices);
+    _audioOutputDevicesController.add(_audioOutputDevices);
+  }
+
+  /// Routes the call's audio to [device], one of [audioOutputDevices]
+  /// (Android). The choice holds until the device goes away, another one is
+  /// selected, or the audio session stops; until then, a headset connecting
+  /// does not take the audio over by itself. When [device] is no longer
+  /// available nothing changes. [audioOutputDevicesStream] reports the
+  /// result.
+  ///
+  /// Does nothing on other platforms. On iOS, present the system's route
+  /// picker (`AVRoutePickerView`) instead.
+  ///
+  /// Experimental: this API may change in a future release.
+  @experimental
+  Future<void> selectAudioOutputDevice(AudioOutputDevice device) async {
+    if (!lkPlatformIs(PlatformType.android)) {
+      logger.warning('selectAudioOutputDevice is only supported on Android');
+      return;
+    }
+    await Native.selectAndroidAudioOutputDevice(type: device.type.name, name: device.name);
   }
 
   /// Invoked from native when the WebRTC audio engine's playout/recording state

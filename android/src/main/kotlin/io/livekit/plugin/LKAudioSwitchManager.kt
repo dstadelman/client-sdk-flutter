@@ -40,7 +40,13 @@ import com.twilio.audioswitch.LegacyAudioSwitch
  * [AudioSwitch] is not thread-safe, so every interaction with it runs on a
  * single dedicated [HandlerThread].
  */
-internal class LKAudioSwitchManager(private val context: Context) {
+internal class LKAudioSwitchManager(
+  private val context: Context,
+  // Called with the available output devices and the selected one, each time
+  // either changes, and with an empty list when the session stops. May run on
+  // the switch's thread or on the main thread (AudioSwitch's own receivers).
+  private val onOutputDevicesChanged: (List<Map<String, Any>>) -> Unit = {},
+) {
   // AudioSwitch is not threadsafe, so confine all access to a single long-lived
   // thread. The AudioSwitch instance is recreated per active session, while
   // queued lifecycle work stays serialized on this thread.
@@ -132,6 +138,8 @@ internal class LKAudioSwitchManager(private val context: Context) {
       audioSwitch?.stop()
       audioSwitch = null
       isActive = false
+      // No session, so nothing to choose from until the next start().
+      onOutputDevicesChanged(emptyList())
     }
   }
 
@@ -161,6 +169,23 @@ internal class LKAudioSwitchManager(private val context: Context) {
     }
   }
 
+  /**
+   * Routes output to the available device of [type] (an [outputDeviceType]
+   * name), and to the one named [name] when several share the type. The
+   * choice holds until it is no longer available, the session stops, or
+   * another device is selected. Does nothing when no such device is
+   * available or no session is active.
+   */
+  @Synchronized
+  fun selectOutputDevice(type: String, name: String?) {
+    handler.post {
+      val switch = audioSwitch ?: return@post
+      val candidates = switch.availableAudioDevices.filter { outputDeviceType(it) == type }
+      val device = candidates.firstOrNull { it.name == name } ?: candidates.firstOrNull() ?: return@post
+      switch.selectDevice(device)
+    }
+  }
+
   private fun createSwitch(
     sessionConfig: SessionConfig,
     speakerRouting: SpeakerRouting,
@@ -180,7 +205,9 @@ internal class LKAudioSwitchManager(private val context: Context) {
         LegacyAudioSwitch(context, false, focusListener, speakerRouting.preferredDeviceList)
     }
     applyConfiguration(switch, sessionConfig)
-    switch.start { _, _ -> }
+    switch.start { devices, selected ->
+      onOutputDevicesChanged(devices.map { outputDeviceMap(it, it == selected) })
+    }
     return switch
   }
 
@@ -250,6 +277,20 @@ internal class LKAudioSwitchManager(private val context: Context) {
     val preferredDeviceList: List<Class<out AudioDevice>>,
   )
 }
+
+// The type names of `AudioOutputDeviceType` in audio_output_device.dart.
+private fun outputDeviceType(device: AudioDevice): String = when (device) {
+  is AudioDevice.Speakerphone -> "speaker"
+  is AudioDevice.Earpiece -> "earpiece"
+  is AudioDevice.WiredHeadset -> "wiredHeadset"
+  is AudioDevice.BluetoothHeadset -> "bluetooth"
+}
+
+private fun outputDeviceMap(device: AudioDevice, selected: Boolean): Map<String, Any> = mapOf(
+  "type" to outputDeviceType(device),
+  "name" to device.name,
+  "selected" to selected,
+)
 
 // Map the Flutter-side enum names (see android_audio_session_adapter.dart) to
 // Android framework constants. Ported from flutter_webrtc's AudioUtils.
