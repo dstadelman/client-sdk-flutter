@@ -171,17 +171,18 @@ internal class LKAudioSwitchManager(
 
   /**
    * Routes output to the available device of [type] (an [outputDeviceType]
-   * name), and to the one named [name] when several share the type. The
-   * choice holds until it is no longer available, the session stops, or
+   * name) named [name], or to the first of that type when [name] is null.
+   * The choice holds until it is no longer available, the session stops, or
    * another device is selected. Does nothing when no such device is
-   * available or no session is active.
+   * available (it went away since the app's list) or no session is active.
    */
   @Synchronized
   fun selectOutputDevice(type: String, name: String?) {
     handler.post {
       val switch = audioSwitch ?: return@post
-      val candidates = switch.availableAudioDevices.filter { outputDeviceType(it) == type }
-      val device = candidates.firstOrNull { it.name == name } ?: candidates.firstOrNull() ?: return@post
+      val device = switch.availableAudioDevices.firstOrNull {
+        outputDeviceType(it) == type && (name == null || it.name == name)
+      } ?: return@post
       switch.selectDevice(device)
     }
   }
