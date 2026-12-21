@@ -118,11 +118,11 @@ void main() {
     final resumeUri = await awaitNewSocket(firstHandlers);
     expect(isResumeUri(resumeUri), isTrue, reason: 'cycle 1 must be a resume');
 
-    // A peer connection fails while the resume waits for its reconnect response. The full
+    // A negotiation fails while the resume waits for its reconnect response. The full
     // reconnect that follows is attempt 1 again: on the last allowed attempt, counting the
     // ended resume would close the room without ever trying the full reconnect.
     final resumeHandlers = ws.handlers;
-    unawaited(container.engine.handleReconnect(ClientDisconnectReason.peerConnectionFailed));
+    unawaited(container.engine.handleReconnect(ClientDisconnectReason.negotiationFailed));
     final restartUri = await awaitNewSocket(resumeHandlers);
     await cancel();
 
@@ -247,21 +247,21 @@ void main() {
     final cancel = room.events.listen(roomEvents.add);
     final previousHandlers = ws.handlers;
 
-    // A PeerConnection failure demands a full reconnect. The socket close that
+    // A negotiation failure demands a full reconnect. The socket close that
     // follows lands a second request whose reason (`signal`) implies only a
     // resume, and it replaces the first request's pending timer.
-    unawaited(container.engine.handleReconnect(ClientDisconnectReason.peerConnectionFailed));
+    unawaited(container.engine.handleReconnect(ClientDisconnectReason.negotiationFailed));
     await container.engine.handleReconnect(ClientDisconnectReason.signal);
 
     final uri = await awaitNewSocket(previousHandlers);
     await cancel();
 
-    expect(isResumeUri(uri), isFalse, reason: 'the peer-connection failure must still force a re-join');
+    expect(isResumeUri(uri), isFalse, reason: 'the negotiation failure must still force a re-join');
     expect(roomEvents.whereType<RoomReconnectingEvent>(), isNotEmpty);
     expect(roomEvents.whereType<RoomResumingEvent>(), isEmpty);
   });
 
-  test('a peer failure reported mid-resume ends the resume and re-joins', () async {
+  test('a negotiation failure reported mid-resume ends the resume and re-joins', () async {
     final roomEvents = <RoomEvent>[];
     final cancel = room.events.listen(roomEvents.add);
 
@@ -270,10 +270,10 @@ void main() {
     final resumeUri = await awaitNewSocket(firstHandlers);
     expect(isResumeUri(resumeUri), isTrue, reason: 'cycle 1 must be a resume');
 
-    // The real request path, not a direct flag write: a PeerConnection reports
-    // failed while the resume is in flight. handleReconnect records the
-    // escalation, which ends the running resume.
-    unawaited(container.engine.handleReconnect(ClientDisconnectReason.peerConnectionFailed));
+    // The real request path, not a direct flag write: a negotiation fails while
+    // the resume is in flight. handleReconnect records the escalation, which
+    // ends the running resume.
+    unawaited(container.engine.handleReconnect(ClientDisconnectReason.negotiationFailed));
 
     final resumeHandlers = ws.handlers;
     ws.onData(lk_rtc.SignalResponse(reconnect: lk_rtc.ReconnectResponse()).writeToBuffer());
@@ -281,7 +281,7 @@ void main() {
     final restartUri = await awaitNewSocket(resumeHandlers);
     await cancel();
 
-    expect(isResumeUri(restartUri), isFalse, reason: 'the peer failure must still force a re-join');
+    expect(isResumeUri(restartUri), isFalse, reason: 'the negotiation failure must still force a re-join');
     expect(roomEvents.whereType<RoomReconnectingEvent>(), isNotEmpty);
     expect(container.engine.fullReconnectOnNext, isFalse, reason: 'the request must be consumed, not left stale');
     expect(

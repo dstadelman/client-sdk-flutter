@@ -355,6 +355,9 @@ class Transport extends Disposable {
 
   rtc.RTCPeerConnectionState? _reportedConnectionState;
 
+  /// Whether `failed` was reported after the answer to the last ICE restart offer was applied.
+  bool _failedAfterIceRestartAnswer = false;
+
   /// Completed whenever [iceRestartAnswered], [reportedConnectionState] or the reported selected
   /// candidate pair changes, and on dispose.
   final ReusableCompleter<void> _iceRestartChanged = ReusableCompleter<void>();
@@ -489,6 +492,7 @@ class Transport extends Disposable {
         // the latest answer names the remote credentials the restarted connection uses
         _iceRestartRemoteUfrag = iceUfragOf(sd.sdp);
         _iceRestartAnswered = true;
+        _failedAfterIceRestartAnswer = false;
         _iceRestartChanged.complete();
       }
     } catch (e) {
@@ -652,6 +656,7 @@ class Transport extends Disposable {
       _iceRestartLocalUfrag = iceUfragOf(offer.sdp);
       _iceRestartRemoteUfrag = null;
       _iceRestartAnswered = false;
+      _failedAfterIceRestartAnswer = false;
       _iceRestartChanged.complete();
     }
     onOffer?.call(offer, offerId);
@@ -675,10 +680,18 @@ class Transport extends Disposable {
   @internal
   Future<void> get iceRestartChanged => _iceRestartChanged.future;
 
+  /// Whether the peer connection reported `failed` after the answer to the last ICE restart offer
+  /// was applied, so the restart itself failed. A `failed` reported before that answer is the
+  /// failure the restart repairs: the connection stays `failed` until the answer gives it new
+  /// candidate pairs to check.
+  @internal
+  bool get failedAfterIceRestartAnswer => _failedAfterIceRestartAnswer;
+
   /// Called by the owner of `pc.onConnectionState` with every connection state change.
   @internal
   void updateConnectionState(rtc.RTCPeerConnectionState state) {
     _reportedConnectionState = state;
+    if (state.isFailed() && _iceRestartAnswered) _failedAfterIceRestartAnswer = true;
     _iceRestartChanged.complete();
   }
 

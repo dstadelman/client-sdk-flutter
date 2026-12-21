@@ -53,6 +53,18 @@ bool isResumeUri(Uri uri) {
   return lk_rtc.JoinRequest.fromBuffer(wrapped.joinRequest).reconnect;
 }
 
+/// The reconnect reason [uri] tells the server: `reconnect_reason` on /rtc, a field of the
+/// JoinRequest on /rtc/v1. Null when it tells none.
+lk_models.ReconnectReason? reconnectReasonOf(Uri uri) {
+  final param = uri.queryParameters['reconnect_reason'];
+  if (param != null) return lk_models.ReconnectReason.valueOf(int.parse(param));
+  final joinRequest = uri.queryParameters['join_request'];
+  if (joinRequest == null) return null;
+  final wrapped = lk_rtc.WrappedJoinRequest.fromBuffer(base64Url.decode(joinRequest));
+  final request = lk_rtc.JoinRequest.fromBuffer(wrapped.joinRequest);
+  return request.hasReconnectReason() ? request.reconnectReason : null;
+}
+
 class E2EContainer {
   late MockWebSocketConnector wsConnector;
   late SignalClient client;

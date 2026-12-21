@@ -1391,17 +1391,20 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     // Decide the escalation now rather than when the retry timer fires. A later
     // request replaces the pending timer together with its reason, so a
-    // Leave{RESUME} that lands right after a peer connection failure would
+    // Leave{RESUME} that lands right after a negotiation failure would
     // otherwise downgrade that failure into a resume.
+    //
+    // A failed peer connection is resumed first, as in client-sdk-js and client-sdk-android. The
+    // resume restarts ICE, which is how WebRTC repairs a failed connection, and keeps the session
+    // that a full reconnect would end for everyone in the room. A resume that does not bring the
+    // peer connections back fails with a MediaConnectException, and the next attempt is the full
+    // reconnect.
     //
     // `leaveReconnect` is intentionally not escalated: since protocol v13 a server
     // Leave carries an action, and `RESUME` (what the server sends for a node
     // migration) must stay a resume. The callers that need a full reconnect
     // (`RECONNECT` leave, connection check) call `setFullReconnectOnNext` themselves.
-    if ([
-      ClientDisconnectReason.negotiationFailed,
-      ClientDisconnectReason.peerConnectionFailed,
-    ].contains(reason)) {
+    if (reason == ClientDisconnectReason.negotiationFailed) {
       setFullReconnectOnNext(true);
     }
 
@@ -1723,9 +1726,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   // which are new in every restart, from the pair reports of the publisher. A publisher that does
   // not report its pair uses [statsFallback] instead.
   //
-  // Fails with a MediaConnectException when the restart does not finish in time or the publisher
-  // fails, so the next attempt is a full reconnect, and with the reason of [abort] once the attempt
-  // is aborted.
+  // Fails with a MediaConnectException when the restart does not finish in time, or the publisher
+  // fails after the restart answer or closes, so the next attempt is a full reconnect, and with the
+  // reason of [abort] once the attempt is aborted.
   Future<void> _waitForPublisherIceRestart(
     Transport publisher,
     IceRestartStatsFallback? statsFallback,
@@ -1750,7 +1753,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
             : publisher.selectedPairIsFromIceRestart;
         if (done) return;
       }
-      if (state == rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+      // A publisher that was already `failed` stays so until the answer gives it new candidate pairs
+      // to check. Only a failure after the answer is one of the restart.
+      if ((state == rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed && publisher.failedAfterIceRestartAnswer) ||
           state == rtc.RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
         throw MediaConnectException('resumeConnection: publisher $state during its ICE restart');
       }
