@@ -239,6 +239,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   /// The attempt [_reconnectTimeout] runs when it fires.
   Future<void> Function()? _pendingAttempt;
 
+  /// Whether [_pendingAttempt] resumes for a network change.
+  bool _pendingForNetworkChange = false;
+
   bool _isClosed = false;
 
   bool get isClosed => _isClosed;
@@ -321,6 +324,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _reconnectTimeout = null;
     }
     _pendingAttempt = null;
+    _pendingForNetworkChange = false;
   }
 
   void _clearPendingReconnect() {
@@ -1393,15 +1397,19 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     }
   }
 
-  /// Resumes at once when the device has a network again after it had none, as client-sdk-swift
-  /// and client-sdk-android do, and when it moves to another type of network, such as from Wi-Fi to
-  /// cellular. The signal connection and the candidate pairs of the old network can stay silent for
-  /// up to 15 seconds before the ping timeout or ICE `failed` reports them. The resume sets both up
-  /// again over the new network and keeps the session. A loss alone starts nothing: there is no
-  /// network to resume over, and an attempt that starts meanwhile waits for one.
+  /// Resumes at once when a type of network the device used went away, such as Wi-Fi when it moves
+  /// to cellular, or when it has a network again after it had none, as client-sdk-swift and
+  /// client-sdk-android do. The signal connection and the candidate pairs of a network that went
+  /// away can stay silent for up to 15 seconds before the ping timeout or ICE `failed` reports them.
+  /// The resume sets both up again over the networks left and keeps the session. A network that
+  /// only joins the ones in use starts nothing, such as Wi-Fi next to cellular on arriving home or
+  /// a VPN that comes up: the connections over the others still work, and a resume would close them
+  /// to dial over a network that may be weaker. A loss of every network starts nothing either:
+  /// there is none to resume over, and an attempt that starts meanwhile waits for one.
   ///
-  /// A retry that waits out its delay runs at once instead, since the new network may well work: a
-  /// later retry waits up to 10.5 seconds. A running attempt is left alone.
+  /// A retry that waits out its delay runs at once on any change to a set with a network in it,
+  /// since the new network may well work and the room has no working connection to lose: a later
+  /// retry waits up to 10.5 seconds. A running attempt is left alone.
   Future<void> _onConnectivityChanged(SignalConnectivityChangedEvent event) async {
     if (event.state.contains(ConnectivityResult.none)) return;
     final pendingAttempt = _pendingAttempt;
@@ -1413,17 +1421,18 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       });
       return;
     }
+    final lostOrRegained =
+        event.oldState.contains(ConnectivityResult.none) || event.oldState.any((type) => !event.state.contains(type));
+    if (!lostOrRegained) {
+      logger.fine('network changed ${event.oldState} => ${event.state}, no resume: a network only joined');
+      return;
+    }
     if (_isClosed || !_sessionConnected || _isReconnecting || connectionState != ConnectionState.connected) {
       logger.fine('network changed to ${event.state}, no resume: a reconnect runs or the room is not in a call');
       return;
     }
     logger.info('network changed ${event.oldState} => ${event.state}, resuming');
-    // Not a peer connection failure reason: the server takes those as an ICE failure and can move
-    // the session to TCP or TURN.
-    await handleReconnect(
-      ClientDisconnectReason.networkChanged,
-      reconnectReason: lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED,
-    );
+    await handleReconnect(ClientDisconnectReason.networkChanged);
   }
 
   @internal
@@ -1486,6 +1495,15 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       ),
     );
 
+    // A resume for a network change tells the server RR_SIGNAL_DISCONNECTED, also when a peer
+    // connection fails while the resume waits out its delay: that failure comes from the change. A
+    // peer connection failure reason would tell the server of an ICE failure, which the server can
+    // answer by moving the session to TCP or TURN.
+    final forNetworkChange =
+        reason == ClientDisconnectReason.networkChanged ||
+        (_pendingForNetworkChange && _reconnectTimeout?.isActive == true);
+    final serverReason = forNetworkChange ? lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED : reconnectReason;
+
     _clearReconnectTimeout();
     if (token != null && _regionUrlProvider != null) {
       // token may have been refreshed, we do not want to recreate the regionUrlProvider
@@ -1493,8 +1511,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _regionUrlProvider!.updateToken(token!);
     }
     logger.fine('WebSocket reconnecting in $delay ms, retry times $_reconnectAttempts');
-    Future<void> attempt() => attemptReconnect(reason, reconnectReason: reconnectReason);
+    Future<void> attempt() => attemptReconnect(reason, reconnectReason: serverReason);
     _pendingAttempt = attempt;
+    _pendingForNetworkChange = forNetworkChange;
     _reconnectTimeout = Timer(Duration(milliseconds: delay), () async {
       await attempt();
     });
