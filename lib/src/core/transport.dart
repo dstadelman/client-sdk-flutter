@@ -356,6 +356,7 @@ class Transport extends Disposable {
   rtc.RTCPeerConnectionState? _reportedConnectionState;
 
   /// Whether `failed` was reported after the answer to the last ICE restart offer was applied.
+  /// Cleared only by the next ICE restart offer.
   bool _failedAfterIceRestartAnswer = false;
 
   /// Completed whenever [iceRestartAnswered], [reportedConnectionState] or the reported selected
@@ -492,7 +493,6 @@ class Transport extends Disposable {
         // the latest answer names the remote credentials the restarted connection uses
         _iceRestartRemoteUfrag = iceUfragOf(sd.sdp);
         _iceRestartAnswered = true;
-        _failedAfterIceRestartAnswer = false;
         _iceRestartChanged.complete();
       }
     } catch (e) {
@@ -683,7 +683,8 @@ class Transport extends Disposable {
   /// Whether the peer connection reported `failed` after the answer to the last ICE restart offer
   /// was applied, so the restart itself failed. A `failed` reported before that answer is the
   /// failure the restart repairs: the connection stays `failed` until the answer gives it new
-  /// candidate pairs to check.
+  /// candidate pairs to check. An answer to a later offer does not clear it, as a renegotiation
+  /// does not repair a failed restart.
   @internal
   bool get failedAfterIceRestartAnswer => _failedAfterIceRestartAnswer;
 
