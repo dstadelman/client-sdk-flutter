@@ -23,14 +23,18 @@
 @Timeout(Duration(seconds: 30))
 library;
 
+import 'dart:async';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' show RTCPeerConnectionState;
 
 import 'package:livekit_client/livekit_client.dart';
 import 'package:livekit_client/src/core/signal_client.dart';
 import 'package:livekit_client/src/internal/events.dart';
 import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk_models;
 import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
+import 'package:livekit_client/src/types/internal.dart';
 import '../mock/e2e_container.dart';
 import '../mock/peerconnection_mock.dart';
 import '../mock/websocket_mock.dart';
@@ -203,6 +207,23 @@ void main() {
       report(_wifi);
 
       await expectResume(socket);
+    });
+
+    test('a peer connection that fails before the resume of a network change starts keeps its reason', () async {
+      await connect();
+      final socket = ws.handlers;
+
+      // The resume for the network change waits out its first delay, and the peer connection over
+      // the network that went away fails meanwhile.
+      unawaited(container.engine.handleReconnect(ClientDisconnectReason.networkChanged));
+      (container.primaryTransport.pc as MockPeerConnection).connectionState =
+          RTCPeerConnectionState.RTCPeerConnectionStateFailed;
+
+      final uri = await newSocket(socket);
+      expect(uri, isNotNull, reason: 'no reconnect started');
+      expect(isResumeUri(uri!), isTrue);
+      // not a peer connection failure, which the server takes as an ICE failure
+      expect(reconnectReasonOf(uri), lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED);
     });
 
     test('a network change while a reconnect runs starts no second one', () async {

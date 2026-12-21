@@ -239,6 +239,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   /// The attempt [_reconnectTimeout] runs when it fires.
   Future<void> Function()? _pendingAttempt;
 
+  /// Whether [_pendingAttempt] resumes for a network change.
+  bool _pendingForNetworkChange = false;
+
   bool _isClosed = false;
 
   bool get isClosed => _isClosed;
@@ -321,6 +324,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _reconnectTimeout = null;
     }
     _pendingAttempt = null;
+    _pendingForNetworkChange = false;
   }
 
   void _clearPendingReconnect() {
@@ -1428,12 +1432,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       return;
     }
     logger.info('network changed ${event.oldState} => ${event.state}, resuming');
-    // Not a peer connection failure reason: the server takes those as an ICE failure and can move
-    // the session to TCP or TURN.
-    await handleReconnect(
-      ClientDisconnectReason.networkChanged,
-      reconnectReason: lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED,
-    );
+    await handleReconnect(ClientDisconnectReason.networkChanged);
   }
 
   @internal
@@ -1496,6 +1495,15 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       ),
     );
 
+    // A resume for a network change tells the server RR_SIGNAL_DISCONNECTED, also when a peer
+    // connection fails while the resume waits out its delay: that failure comes from the change. A
+    // peer connection failure reason would tell the server of an ICE failure, which the server can
+    // answer by moving the session to TCP or TURN.
+    final forNetworkChange =
+        reason == ClientDisconnectReason.networkChanged ||
+        (_pendingForNetworkChange && _reconnectTimeout?.isActive == true);
+    final serverReason = forNetworkChange ? lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED : reconnectReason;
+
     _clearReconnectTimeout();
     if (token != null && _regionUrlProvider != null) {
       // token may have been refreshed, we do not want to recreate the regionUrlProvider
@@ -1503,8 +1511,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _regionUrlProvider!.updateToken(token!);
     }
     logger.fine('WebSocket reconnecting in $delay ms, retry times $_reconnectAttempts');
-    Future<void> attempt() => attemptReconnect(reason, reconnectReason: reconnectReason);
+    Future<void> attempt() => attemptReconnect(reason, reconnectReason: serverReason);
     _pendingAttempt = attempt;
+    _pendingForNetworkChange = forNetworkChange;
     _reconnectTimeout = Timer(Duration(milliseconds: delay), () async {
       await attempt();
     });
