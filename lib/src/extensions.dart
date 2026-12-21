@@ -110,18 +110,14 @@ extension RTCIceCandidateExt on rtc.RTCIceCandidate {
 extension RTCPeerConnectionStateExt on rtc.RTCPeerConnectionState {
   bool isConnected() => this == rtc.RTCPeerConnectionState.RTCPeerConnectionStateConnected;
 
-  bool isDisconnected() => [
-    rtc.RTCPeerConnectionState.RTCPeerConnectionStateClosed,
-    rtc.RTCPeerConnectionState.RTCPeerConnectionStateDisconnected,
-  ].contains(this);
-
   bool isFailed() => this == rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed;
 
   /// Whether the engine reconnects for this state: `failed` or `closed`, not `disconnected`.
-  /// WebRTC reports `disconnected` when ICE consent checks go unanswered for a few seconds, as on a
-  /// lossy link, and returns to `connected` by itself; it reports `failed` once the path is gone. A
-  /// reconnect on `disconnected` replaces a signal connection that still works with one that must be
-  /// set up over the same lossy link. client-sdk-js and client-sdk-android wait for `failed` too.
+  /// WebRTC reports `disconnected` when ICE consent checks go unanswered for about 5 seconds, as on a
+  /// lossy link, and returns to `connected` by itself; it reports `failed` when no candidate pair has
+  /// had an answer for about 15 seconds. A reconnect on `disconnected` replaces a signal connection
+  /// that still works with one that must be set up over the same lossy link. client-sdk-js and
+  /// client-sdk-android wait for `failed` too.
   bool needsReconnect() => isFailed() || this == rtc.RTCPeerConnectionState.RTCPeerConnectionStateClosed;
 }
 

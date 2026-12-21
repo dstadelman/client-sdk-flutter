@@ -1087,11 +1087,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     publisher?.pc.onConnectionState = (state) async {
       publisher?.updateConnectionState(state);
-      if ([
-        rtc.RTCPeerConnectionState.RTCPeerConnectionStateClosed,
-        rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed,
-        rtc.RTCPeerConnectionState.RTCPeerConnectionStateDisconnected,
-      ].contains(state)) {
+      // A wait for the publisher to connect ends with an error only for a state that starts a
+      // reconnect, so a send that waits sees the reconnect running and waits it out. A
+      // `disconnected` publisher can come back by itself, and the wait goes on.
+      if (state.needsReconnect()) {
         _resetPublisherConnection();
       }
       events.emit(
