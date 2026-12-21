@@ -31,8 +31,19 @@ bool lkPlatformIsDesktop() => [
   PlatformType.linux,
 ].contains(lkPlatform());
 
+/// Whether a local microphone track starts the audio device module's
+/// recording itself, before WebRTC does as it publishes the track.
+///
+/// Not on Android. There it prewarms the recorder
+/// (`JavaAudioDeviceModule.prewarmRecording`), and in WebRTC 150.7871.10 and
+/// earlier, a prewarmed record thread can deliver a buffer of 0 frames while
+/// the first `InitRecording` of the process is still running. The capture
+/// resampler then indexes an empty span, and libc++ hardening aborts the app
+/// (webrtc-sdk/webrtc#358, fixed by webrtc-sdk/webrtc#371). Without the
+/// prewarm, WebRTC starts the record thread only after `InitRecording`
+/// returns. Android again once a WebRTC release has that fix.
 bool lkPlatformSupportsExplicitAudioRecordingStart() =>
-    !lkPlatformIsTest() && [PlatformType.iOS, PlatformType.macOS, PlatformType.android].contains(lkPlatform());
+    !lkPlatformIsTest() && [PlatformType.iOS, PlatformType.macOS].contains(lkPlatform());
 
 bool lkPlatformSupportsE2EE() => lkE2EESupportedImplementation();
 
