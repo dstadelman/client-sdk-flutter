@@ -1064,7 +1064,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         // A peer connection of a running full reconnect can fail and then connect before the
         // attempt ends. The attempt checks its peer connections before it succeeds, so a request from
         // here would only start another full reconnect after it.
-        if (!_attemptIsFullReconnect && (state.isDisconnected() || state.isFailed())) {
+        if (!_attemptIsFullReconnect && state.needsReconnect()) {
           await handleReconnect(
             state.isFailed()
                 ? ClientDisconnectReason.peerConnectionFailed
@@ -1102,7 +1102,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       );
       logger.fine('publisher connectionState: $state');
       // left to the running full reconnect, as for the subscriber
-      if (!_attemptIsFullReconnect && (state.isDisconnected() || state.isFailed())) {
+      if (!_attemptIsFullReconnect && state.needsReconnect()) {
         await handleReconnect(
           state.isFailed() ? ClientDisconnectReason.peerConnectionFailed : ClientDisconnectReason.peerConnectionClosed,
           reconnectReason: lk_models.ReconnectReason.RR_PUBLISHER_FAILED,
