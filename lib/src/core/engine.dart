@@ -195,6 +195,13 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   late EventsListener<SignalEvent> _signalListener = signalClient.createListener(synchronized: true);
 
+  /// Hears network changes. Not one of the serialized signal handlers, so a network change is acted
+  /// on while they are busy, and kept across the full reconnects that replace those.
+  late final EventsListener<SignalEvent> _connectivityListener = signalClient.createListener();
+
+  /// Whether this session's connect finished, so the room is in a call a network change can resume.
+  bool _sessionConnected = false;
+
   // The waits for the server's answer to a request of the current signal connection. A full
   // reconnect, a cleanUp and a new connect replace that connection, and the answer would come on
   // its socket, which is gone: each wait is ended then. A wait leaves the set when it ends, so
@@ -228,6 +235,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   int _reconnectAttempts = 0;
   Timer? _reconnectTimeout;
   DateTime? _reconnectStart;
+
+  /// The attempt [_reconnectTimeout] runs when it fires.
+  Future<void> Function()? _pendingAttempt;
 
   bool _isClosed = false;
 
@@ -310,6 +320,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _reconnectTimeout?.cancel();
       _reconnectTimeout = null;
     }
+    _pendingAttempt = null;
   }
 
   void _clearPendingReconnect() {
@@ -334,11 +345,13 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     _setUpEngineListeners();
     _setUpSignalListeners();
+    _connectivityListener.on<SignalConnectivityChangedEvent>(_onConnectivityChanged);
 
     onDispose(() async {
       await cleanUp();
       await events.dispose();
       await _signalListener.dispose();
+      await _connectivityListener.dispose();
       _reliableReceivedState.dispose();
     });
   }
@@ -359,6 +372,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     RegionUrlProvider? regionUrlProvider,
   }) async {
     _isClosed = false;
+    _sessionConnected = false;
     // a new connection, possibly to another server, probes /rtc/v1 again
     _v1PathUnavailable = false;
     // disconnect() cancels the signal listeners when it stops a pending
@@ -457,6 +471,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       );
       connectStopwatch.stop();
       logger.info('connection setup took ${connectStopwatch.elapsedMilliseconds} ms');
+      _sessionConnected = true;
       events.emit(const EngineConnectedEvent());
     } catch (error) {
       logger.fine('Connect Error $error');
@@ -481,6 +496,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   Future<void> cleanUp() async {
     logger.fine('[$objectId] cleanUp()');
 
+    _sessionConnected = false;
     _replaceSignalConnection();
 
     await publisher?.dispose();
@@ -1377,6 +1393,39 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     }
   }
 
+  /// Resumes at once when the device has a network again after it had none, as client-sdk-swift
+  /// and client-sdk-android do, and when it moves to another type of network, such as from Wi-Fi to
+  /// cellular. The signal connection and the candidate pairs of the old network can stay silent for
+  /// up to 15 seconds before the ping timeout or ICE `failed` reports them. The resume sets both up
+  /// again over the new network and keeps the session. A loss alone starts nothing: there is no
+  /// network to resume over, and an attempt that starts meanwhile waits for one.
+  ///
+  /// A retry that waits out its delay runs at once instead, since the new network may well work: a
+  /// later retry waits up to 10.5 seconds. A running attempt is left alone.
+  Future<void> _onConnectivityChanged(SignalConnectivityChangedEvent event) async {
+    if (event.state.contains(ConnectivityResult.none)) return;
+    final pendingAttempt = _pendingAttempt;
+    if (!_isClosed && pendingAttempt != null && _reconnectTimeout?.isActive == true) {
+      logger.info('network changed ${event.oldState} => ${event.state}, retrying now');
+      _reconnectTimeout?.cancel();
+      _reconnectTimeout = Timer(Duration.zero, () async {
+        await pendingAttempt();
+      });
+      return;
+    }
+    if (_isClosed || !_sessionConnected || _isReconnecting || connectionState != ConnectionState.connected) {
+      logger.fine('network changed to ${event.state}, no resume: a reconnect runs or the room is not in a call');
+      return;
+    }
+    logger.info('network changed ${event.oldState} => ${event.state}, resuming');
+    // Not a peer connection failure reason: the server takes those as an ICE failure and can move
+    // the session to TCP or TURN.
+    await handleReconnect(
+      ClientDisconnectReason.networkChanged,
+      reconnectReason: lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED,
+    );
+  }
+
   @internal
   Future<void> handleReconnect(
     ClientDisconnectReason reason, {
@@ -1444,11 +1493,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _regionUrlProvider!.updateToken(token!);
     }
     logger.fine('WebSocket reconnecting in $delay ms, retry times $_reconnectAttempts');
+    Future<void> attempt() => attemptReconnect(reason, reconnectReason: reconnectReason);
+    _pendingAttempt = attempt;
     _reconnectTimeout = Timer(Duration(milliseconds: delay), () async {
-      await attemptReconnect(
-        reason,
-        reconnectReason: reconnectReason,
-      );
+      await attempt();
     });
   }
 

@@ -17,6 +17,7 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import 'package:collection/collection.dart' show SetEquality;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
@@ -79,8 +80,30 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
     return _requestId;
   }
 
+  /// The network types the device was last known to be connected through, empty before the first
+  /// check.
   List<ConnectivityResult> _connectivityResult = [];
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
+
+  /// Takes a report of the network types the device is connected through, and emits
+  /// [SignalConnectivityChangedEvent] when their set differs from the last one known. The values
+  /// are compared, not the lists: the platform sends the current value to each new listener, and
+  /// the Android emulator repeats the same Wi-Fi every few seconds, and neither is a change. The
+  /// first value known is no change either.
+  @visibleForTesting
+  void handleConnectivityChanged(List<ConnectivityResult> result) {
+    final previous = _connectivityResult;
+    _connectivityResult = result;
+    if (previous.isEmpty || const SetEquality<ConnectivityResult>().equals(previous.toSet(), result.toSet())) {
+      return;
+    }
+    if (result.contains(ConnectivityResult.none)) {
+      logger.warning('lost connectivity');
+    } else {
+      logger.info('Connectivity changed, ${previous} => ${result}');
+    }
+    events.emit(SignalConnectivityChangedEvent(oldState: previous, state: result));
+  }
 
   Future<bool> networkIsAvailable() async {
     // Skip check for web or flutter test
@@ -125,23 +148,12 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
   }) async {
     if (!kIsWeb && !lkPlatformIsTest()) {
       _connectivityResult = await Connectivity().checkConnectivity();
-      await _connectivitySubscription?.cancel();
-      _connectivitySubscription = Connectivity().onConnectivityChanged.listen((List<ConnectivityResult> result) {
-        if (_connectivityResult != result) {
-          if (result.contains(ConnectivityResult.none)) {
-            logger.warning('lost connectivity');
-          } else {
-            logger.info('Connectivity changed, ${_connectivityResult} => ${result}');
-          }
-          events.emit(
-            SignalConnectivityChangedEvent(
-              oldState: _connectivityResult,
-              state: result,
-            ),
-          );
-          _connectivityResult = result;
-        }
-      });
+      // One subscription for the life of this client, so no change falls between two of them.
+      _connectivitySubscription ??= Connectivity().onConnectivityChanged.listen(
+        handleConnectivityChanged,
+        onError: (Object error) => logger.warning('connectivity updates failed: $error'),
+        onDone: () => _connectivitySubscription = null,
+      );
 
       if (_connectivityResult.contains(ConnectivityResult.none)) {
         logger.warning('no internet connection');
