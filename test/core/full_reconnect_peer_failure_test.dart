@@ -209,10 +209,12 @@ void main() {
       subscriberPc().connectionState = RTCPeerConnectionState.RTCPeerConnectionStateFailed;
       final uri = await newSocket(handlers);
       expect(uri, isNotNull, reason: 'a failure after the re-join was ignored');
-      expect(uri!.queryParameters['reconnect'], isNull);
+      expect(uri!.queryParameters['reconnect'], '1', reason: 'a failed peer connection is resumed first');
     });
 
-    test('a peer connection that fails during a resume still ends it and re-joins', () async {
+    test('a peer connection that fails during a resume does not end it', () async {
+      // The candidate pairs of a network the device left fail while the resume restores the
+      // session over the new one. The ICE restart of the resume repairs them.
       final previous = ws.handlers;
       ws.onDispose();
       final resumeUri = await newSocket(previous);
@@ -221,11 +223,12 @@ void main() {
       final resumeHandlers = ws.handlers;
       subscriberPc().connectionState = RTCPeerConnectionState.RTCPeerConnectionStateFailed;
       ws.onData(lk_rtc.SignalResponse(reconnect: lk_rtc.ReconnectResponse()).writeToBuffer());
+      // what the ICE restart the server starts on a resume does
+      subscriberPc().connectionState = RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+      await reconnected();
 
-      final uri = await newSocket(resumeHandlers);
-      expect(uri, isNotNull, reason: 'the resume went on');
-      expect(uri!.queryParameters['reconnect'], isNull, reason: 'a failed peer connection needs a re-join');
-      expect(events.whereType<RoomReconnectedEvent>(), isEmpty);
+      expect(await newSocket(resumeHandlers, maxWaitMs: 500), isNull, reason: 'the resume was ended');
+      expect(events.whereType<RoomReconnectingEvent>(), isEmpty, reason: 'the session was re-joined');
     });
   });
 

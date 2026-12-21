@@ -128,6 +128,11 @@ class MockPeerConnection extends RTCPeerConnection {
   /// While set, [setLocalDescription] throws it.
   Object? setLocalDescriptionError;
 
+  /// Whether a local offer set while an earlier answer is applied reports `connected` at once.
+  /// WebRTC keeps the state it has until the answer to an ICE restart offer arrives, `failed`
+  /// included; a test that needs that turns this off.
+  bool connectOnLocalOffer = true;
+
   @override
   Future<void> setLocalDescription(RTCSessionDescription description) async {
     if (setLocalDescriptionGate != null && !setLocalDescriptionHeld.isCompleted) setLocalDescriptionHeld.complete();
@@ -136,7 +141,7 @@ class MockPeerConnection extends RTCPeerConnection {
     if (error != null) throw error;
     _localDescription = description;
     _updateSignalingState(description, local: true);
-    _handleIceConnection();
+    if (description.type != _offerType || connectOnLocalOffer) _handleIceConnection();
   }
 
   @override

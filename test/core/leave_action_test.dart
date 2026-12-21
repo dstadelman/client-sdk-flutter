@@ -203,17 +203,17 @@ void main() {
     expectFullReconnect(roomEvents);
   });
 
-  test('a Leave{RESUME} arriving before a peer failure retry keeps the escalation', () async {
+  test('a Leave{RESUME} arriving before a negotiation failure retry keeps the escalation', () async {
     await connectWithRemoteParticipant();
 
     final roomEvents = <RoomEvent>[];
     final sub = room.events.listen(roomEvents.add);
     final previousHandlers = ws.handlers;
 
-    // The peer connection failure schedules a retry that must be a full
+    // The negotiation failure schedules a retry that must be a full
     // reconnect. The Leave replaces that pending retry with its own reason;
     // the escalation decided for the failure must survive the swap.
-    final failure = container.engine.handleReconnect(ClientDisconnectReason.peerConnectionFailed);
+    final failure = container.engine.handleReconnect(ClientDisconnectReason.negotiationFailed);
     sendLeave(lk_rtc.LeaveRequest_Action.RESUME, lk_models.DisconnectReason.MIGRATION);
     await failure;
 
