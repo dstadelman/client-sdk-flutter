@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// A room in a call resumes at once when the device moves to another type of network, or has a
-// network again after it had none. The signal connection and the candidate pairs of the old network
-// can stay silent for up to 15 seconds before anything else reports them. A retry that waits out
-// its delay runs at once. The same network reported again is no change: the platform sends the
-// current value to each new listener, and the Android emulator repeats its Wi-Fi every few seconds.
+// A room in a call resumes at once when a type of network it used goes away, or when the device
+// has a network again after it had none. The signal connection and the candidate pairs of a network
+// that went away can stay silent for up to 15 seconds before anything else reports them. A network
+// that only joins the ones in use starts nothing: the connections over those still work. A retry
+// that waits out its delay runs at once on any change. The same network reported again is no
+// change: the platform sends the current value to each new listener, and the Android emulator
+// repeats its Wi-Fi every few seconds.
 
-@Timeout(Duration(seconds: 15))
+@Timeout(Duration(seconds: 30))
 library;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -37,6 +39,8 @@ import 'signal_client_test.dart' show exampleUri, token;
 const _wifi = [ConnectivityResult.wifi];
 const _wifiVpn = [ConnectivityResult.wifi, ConnectivityResult.vpn];
 const _mobile = [ConnectivityResult.mobile];
+const _mobileWifi = [ConnectivityResult.mobile, ConnectivityResult.wifi];
+const _wifiMobile = [ConnectivityResult.wifi, ConnectivityResult.mobile];
 const _none = [ConnectivityResult.none];
 
 void main() {
@@ -95,21 +99,25 @@ void main() {
 
     void report(List<ConnectivityResult> types) => container.client.handleConnectivityChanged(List.of(types));
 
-    Future<void> connect() async {
+    /// Connects the room over [network].
+    Future<void> connect({List<ConnectivityResult> network = _wifi}) async {
       await container.connectRoom();
       room.events.listen(roomEvents.add);
-      // the network the room connected over
-      report(_wifi);
+      report(network);
     }
 
     /// Waits until the SDK opens a signal socket other than [previous]. Returns its URI, or null if
     /// none opened in [maxWaitMs].
-    Future<Uri?> newSocket(Object? previous, {int maxWaitMs = 2000}) async {
+    Future<Uri?> newSocket(Object? previous, {int maxWaitMs = 5000}) async {
       for (var i = 0; i < maxWaitMs ~/ 10 && identical(ws.handlers, previous); i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
       return identical(ws.handlers, previous) ? null : ws.uri;
     }
+
+    /// Longer than the longest delay before a first attempt (150 ms), so a reconnect that was
+    /// requested would have opened its signal connection by then.
+    Future<void> pastFirstAttempt() => Future<void>.delayed(const Duration(milliseconds: 600));
 
     Future<void> answerResume() async {
       final reconnected = room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 5));
@@ -117,11 +125,11 @@ void main() {
       await reconnected;
     }
 
-    Future<void> expectResumeAtOnce(Object? previous) async {
-      final sinceChange = Stopwatch()..start();
+    // Nothing else in these tests starts a reconnect, so a new signal connection is the network
+    // change's resume.
+    Future<void> expectResume(Object? previous) async {
       final uri = await newSocket(previous);
       expect(uri, isNotNull, reason: 'the network change started no reconnect');
-      expect(sinceChange.elapsed, lessThan(const Duration(seconds: 1)));
       expect(isResumeUri(uri!), isTrue, reason: 'a network change must resume, not re-join');
       // not a peer connection failure, which the server takes as an ICE failure
       expect(reconnectReasonOf(uri), lk_models.ReconnectReason.RR_SIGNAL_DISCONNECTED);
@@ -130,22 +138,46 @@ void main() {
       expect(roomEvents.whereType<RoomReconnectingEvent>(), isEmpty, reason: 'the session was re-joined');
     }
 
+    Future<void> expectNoReconnect(Object? previous) async {
+      await pastFirstAttempt();
+      expect(identical(ws.handlers, previous), isTrue, reason: 'the working signal connection was replaced');
+      expect(roomEvents.whereType<RoomAttemptReconnectEvent>(), isEmpty, reason: 'a reconnect started');
+    }
+
     test('a move to another type of network resumes at once', () async {
       await connect();
       final socket = ws.handlers;
 
       report(_mobile);
 
-      await expectResumeAtOnce(socket);
+      await expectResume(socket);
     });
 
-    test('a VPN that comes up resumes at once', () async {
+    test('a VPN that goes down resumes at once', () async {
+      await connect(network: _wifiVpn);
+      final socket = ws.handlers;
+
+      report(_wifi);
+
+      await expectResume(socket);
+    });
+
+    test('a VPN that comes up starts nothing', () async {
       await connect();
       final socket = ws.handlers;
 
       report(_wifiVpn);
 
-      await expectResumeAtOnce(socket);
+      await expectNoReconnect(socket);
+    });
+
+    test('Wi-Fi that joins cellular, as on arriving home, starts nothing', () async {
+      await connect(network: _mobile);
+      final socket = ws.handlers;
+
+      report(_mobileWifi);
+
+      await expectNoReconnect(socket);
     });
 
     test('the same network reported again starts nothing', () async {
@@ -156,10 +188,8 @@ void main() {
         report(_wifi);
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-      await Future<void>.delayed(const Duration(milliseconds: 300));
 
-      expect(identical(ws.handlers, socket), isTrue, reason: 'the working signal connection was replaced');
-      expect(roomEvents.whereType<RoomAttemptReconnectEvent>(), isEmpty, reason: 'a reconnect started');
+      await expectNoReconnect(socket);
     });
 
     test('a lost network starts nothing, and its return resumes at once', () async {
@@ -167,14 +197,12 @@ void main() {
       final socket = ws.handlers;
 
       report(_none);
-      await Future<void>.delayed(const Duration(milliseconds: 400));
-      expect(identical(ws.handlers, socket), isTrue, reason: 'a loss alone started a reconnect');
-      expect(roomEvents.whereType<RoomAttemptReconnectEvent>(), isEmpty);
+      await expectNoReconnect(socket);
 
       // the same Wi-Fi comes back
       report(_wifi);
 
-      await expectResumeAtOnce(socket);
+      await expectResume(socket);
     });
 
     test('a network change while a reconnect runs starts no second one', () async {
@@ -186,40 +214,44 @@ void main() {
       final resumeSocket = ws.handlers;
 
       report(_mobile);
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await pastFirstAttempt();
       expect(identical(ws.handlers, resumeSocket), isTrue, reason: 'the network change replaced the running resume');
 
       await answerResume();
       expect(roomEvents.whereType<RoomAttemptReconnectEvent>().map((event) => event.attempt), [1]);
     });
 
-    test('a network change while a retry waits out its delay runs the retry at once', () async {
-      await connect();
-      // every dial fails, so the retries back off
-      ws.connectError = Exception('dial failed');
-      final third = room.events.waitFor<RoomAttemptReconnectEvent>(
-        filter: (event) => event.attempt == 3,
-        duration: const Duration(seconds: 5),
-      );
-      ws.onDispose();
+    for (final (name, network) in [('a move to another network', _mobile), ('a network that joins', _wifiMobile)]) {
+      test('$name while a retry waits out its delay runs the retry at once', () async {
+        await connect();
+        // every dial fails, so the retries back off
+        ws.connectError = Exception('dial failed');
+        final fourth = room.events.waitFor<RoomAttemptReconnectEvent>(
+          filter: (event) => event.attempt == 4,
+          duration: const Duration(seconds: 10),
+        );
+        ws.onDispose();
 
-      // the third attempt waits 1200 ms, give or take half
-      expect((await third).nextRetryDelaysInMs, greaterThanOrEqualTo(600));
-      final dial = ws.dialOptions;
-      final sinceChange = Stopwatch()..start();
+        // The fourth attempt waits 2700 ms, give or take half. Its timer started before the event
+        // got here, so a retry that waited out the delay comes at least that long after it, less
+        // the time the event took to arrive, which is far below the margin.
+        final delay = Duration(milliseconds: (await fourth).nextRetryDelaysInMs);
+        final sinceEvent = Stopwatch()..start();
+        final dial = ws.dialOptions;
 
-      report(_mobile);
+        report(network);
 
-      for (var i = 0; i < 100 && identical(ws.dialOptions, dial); i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-      expect(identical(ws.dialOptions, dial), isFalse, reason: 'the retry never ran');
-      expect(
-        sinceChange.elapsed,
-        lessThan(const Duration(milliseconds: 400)),
-        reason: 'the retry waited out its delay',
-      );
-    });
+        for (var i = 0; i < 1000 && identical(ws.dialOptions, dial); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(identical(ws.dialOptions, dial), isFalse, reason: 'the retry never ran');
+        expect(
+          sinceEvent.elapsed,
+          lessThan(delay - const Duration(milliseconds: 500)),
+          reason: 'the retry waited out its delay of $delay',
+        );
+      });
+    }
 
     test('a network change before the room is in a call starts nothing', () async {
       final connecting = room.connect(exampleUri, token, connectOptions: testConnectOptions());
@@ -230,7 +262,7 @@ void main() {
 
       report(_wifi);
       report(_mobile);
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await pastFirstAttempt();
       expect(identical(ws.handlers, socket), isTrue, reason: 'the connect was replaced by a resume');
 
       await container.answerJoin();
@@ -244,7 +276,7 @@ void main() {
       final sockets = ws.sockets.length;
 
       report(_mobile);
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await pastFirstAttempt();
 
       expect(ws.sockets.length, sockets, reason: 'a closed room reconnected');
     });

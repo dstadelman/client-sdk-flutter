@@ -26,6 +26,6 @@ enum ClientDisconnectReason {
   leaveReconnect,
   reconnectAttemptsExceeded,
 
-  /// The device moved to another network, or has one again after it had none.
+  /// A network the device used went away, or the device has one again after it had none.
   networkChanged,
 }
