@@ -367,6 +367,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     return super.dispose();
   }
 
+  /// [abort] ends this connect at its next wait.
   Future<void> connect(
     String url,
     String token, {
@@ -374,7 +375,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     RoomOptions? roomOptions,
     FastConnectOptions? fastConnectOptions,
     RegionUrlProvider? regionUrlProvider,
+    AbortToken? abort,
   }) async {
+    abort?.throwIfAborted();
     _isClosed = false;
     _sessionConnected = false;
     // a new connection, possibly to another server, probes /rtc/v1 again
@@ -391,6 +394,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       roomOptions: roomOptions,
       fastConnectOptions: fastConnectOptions,
       regionUrlProvider: regionUrlProvider,
+      abort: abort,
     );
   }
 
@@ -403,7 +407,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     RoomOptions? roomOptions,
     FastConnectOptions? fastConnectOptions,
     RegionUrlProvider? regionUrlProvider,
+    AbortToken? abort,
   }) async {
+    abort ??= AbortToken();
     this.url = url;
     this.token = token;
     // update new options (if exists)
@@ -434,6 +440,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
           token,
           connectOptions: signalOptions,
           roomOptions: this.roomOptions,
+          abort: abort,
         );
       } on ConnectException catch (e) {
         // If v1 path returned ServiceNotFound, fall back to v0 (dual PC)
@@ -445,6 +452,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
             token,
             connectOptions: signalOptions.copyWith(singlePeerConnection: false),
             roomOptions: this.roomOptions,
+            abort: abort,
           );
         } else {
           rethrow;
@@ -452,11 +460,13 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       }
 
       // wait for join response
-      await events.waitFor<EngineJoinResponseEvent>(
-        duration: this.connectOptions.timeouts.connection,
-        onTimeout: () => throw ConnectException(
-          'Timed out waiting for SignalJoinResponseEvent',
-          reason: ConnectionErrorReason.Timeout,
+      await abort.guard(
+        events.waitFor<EngineJoinResponseEvent>(
+          duration: this.connectOptions.timeouts.connection,
+          onTimeout: () => throw ConnectException(
+            'Timed out waiting for SignalJoinResponseEvent',
+            reason: ConnectionErrorReason.Timeout,
+          ),
         ),
       );
       // The join response created the publisher. It derives the start bitrate hint from this
@@ -466,11 +476,13 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       logger.fine('Waiting for engine to connect...');
 
       // wait until primary pc is connected
-      await events.waitFor<EnginePeerStateUpdatedEvent>(
-        filter: (event) => event.isPrimary && event.state.isConnected(),
-        duration: this.connectOptions.timeouts.connection,
-        onTimeout: () => throw MediaConnectException(
-          'Timed out waiting for PeerConnection to connect, please check your network for ice connectivity',
+      await abort.guard(
+        events.waitFor<EnginePeerStateUpdatedEvent>(
+          filter: (event) => event.isPrimary && event.state.isConnected(),
+          duration: this.connectOptions.timeouts.connection,
+          onTimeout: () => throw MediaConnectException(
+            'Timed out waiting for PeerConnection to connect, please check your network for ice connectivity',
+          ),
         ),
       );
       connectStopwatch.stop();
@@ -482,8 +494,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
       // during a reconnect this connect() runs inside restartConnection and
       // attemptReconnect owns disconnect emission, emitting here as well
-      // would produce two events for one failure
-      if (!_isReconnecting && !_attemptingReconnect) {
+      // would produce two events for one failure. disconnect() reports an
+      // aborted connect itself.
+      if (!_isReconnecting && !_attemptingReconnect && !abort.isAborted) {
         events.emit(
           EngineDisconnectedEvent(
             reason: error is CertificatePinningException
@@ -1893,6 +1906,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         roomOptions: roomOptions,
         connectOptions: connectOptions,
         fastConnectOptions: fastConnectOptions,
+        abort: _attemptAbort,
       );
 
       if (_publisherRequired) {
@@ -1920,7 +1934,8 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       // same pins and each attempt is another TLS handshake with an endpoint
       // that already failed validation. Initial connect behaves the same way,
       // room.connect only fails over on WebSocketException/ConnectException.
-      if (error is CertificatePinningException) {
+      // A closed engine has nowhere to go either.
+      if (error is CertificatePinningException || _isClosed) {
         _regionUrlProvider?.resetAttempts();
         rethrow;
       }

@@ -40,6 +40,7 @@ import '../proto/livekit_models.pb.dart' as lk_models;
 import '../proto/livekit_rtc.pb.dart' as lk_rtc;
 import '../rpc/rpc_client_manager.dart';
 import '../rpc/rpc_server_manager.dart';
+import '../support/abort_token.dart';
 import '../support/disposable.dart';
 import '../support/platform.dart';
 import '../support/region_url_provider.dart';
@@ -141,6 +142,9 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   /// and reports a disconnect before [connect] retries another region, and
   /// that cleanup must not throw away state the retry still needs.
   bool _connectInProgress = false;
+
+  // Ends the last connect() while it still runs, see [_abortConnect].
+  AbortToken? _connectAbort;
 
   /// Lets tests install a provider with known regions, so a failover can be
   /// exercised without reaching a real LiveKit Cloud endpoint.
@@ -261,6 +265,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
   @override
   Future<bool> dispose() {
+    _abortConnect();
     // Room cleanup tears down transports before Engine.dispose() is reached.
     engine.markClosed();
     return super.dispose();
@@ -339,6 +344,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       );
     }
     connectOptions ??= ConnectOptions();
+    final abort = _connectAbort = AbortToken();
     _pendingTrackQueue.updateTtl(connectOptions.timeouts.subscribe);
     // ignore: deprecated_member_use_from_same_package
     if ((effectiveRoomOptions.encryption != null || effectiveRoomOptions.e2eeOptions != null) &&
@@ -406,8 +412,14 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       await AudioManager.instance.setSpeakerOutputPreferred(legacySpeakerOn);
     }
 
+    abort.throwIfAborted();
     // configure audio for native platform
     await NativeAudioManagement.start();
+    if (abort.isAborted) {
+      // disconnect() or dispose() may have stopped it before it had started.
+      await NativeAudioManagement.stop();
+      abort.throwIfAborted();
+    }
 
     var didConnect = false;
     _connectInProgress = true;
@@ -419,16 +431,18 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         roomOptions: effectiveRoomOptions,
         fastConnectOptions: fastConnectOptions,
         regionUrlProvider: _regionUrlProvider,
+        abort: abort,
       );
       didConnect = true;
     } catch (e) {
       logger.warning('could not connect to $url $e');
-      if (_regionUrlProvider != null && canFailOverToAnotherRegion(e)) {
+      if (_regionUrlProvider != null && !abort.isAborted && canFailOverToAnotherRegion(e)) {
         try {
           String? nextUrl;
           try {
-            nextUrl = await _regionUrlProvider!.getNextBestRegionUrl();
+            nextUrl = await abort.guard(_regionUrlProvider!.getNextBestRegionUrl());
           } catch (error) {
+            abort.throwIfAborted();
             if (error is ConnectException && (error.statusCode == 401)) {
               rethrow;
             }
@@ -442,6 +456,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
               roomOptions: effectiveRoomOptions,
               fastConnectOptions: fastConnectOptions,
               regionUrlProvider: _regionUrlProvider,
+              abort: abort,
             );
             didConnect = true;
           } else {
@@ -461,7 +476,9 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       }
     } finally {
       _connectInProgress = false;
-      if (!didConnect) {
+      // disconnect() and dispose() stop it themselves. By the time the connect they aborted ends,
+      // another room may have started it.
+      if (!didConnect && !abort.isAborted) {
         await NativeAudioManagement.stop();
       }
     }
@@ -880,6 +897,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   /// connect() may be called again immediately. A call made while another
   /// disconnect() is tearing down returns at once, without waiting for it.
   Future<void> disconnect() async {
+    _abortConnect();
     // A call while a disconnect() is tearing down, from the app or from a
     // callback that teardown runs, has nothing left to do.
     if (_disconnecting) return;
@@ -1228,6 +1246,12 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 }
 
 extension RoomPrivateMethods on Room {
+  // Ends a connect() that still runs, at its next wait. Without it that connect goes on in a closed
+  // room: it can try another region, and join the server after the app has left.
+  void _abortConnect() => _connectAbort?.abort(
+    ConnectException('The room was closed before it was connected', reason: ConnectionErrorReason.InternalError),
+  );
+
   // resets internal state to a re-usable state
   Future<void> _cleanUp({bool disposeLocalParticipant = true, bool preservePreConnectAudio = false}) async {
     logger.fine('[${objectId}] cleanUp()');
