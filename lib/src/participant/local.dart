@@ -45,8 +45,8 @@ import '../track/local/video.dart';
 import '../track/options.dart';
 import '../types/audio_encoding.dart';
 import '../types/data_stream.dart';
+import '../types/fec_protection.dart';
 import '../types/other.dart';
-import '../types/video_dimensions.dart';
 import 'participant.dart';
 
 import '../utils.dart'
@@ -340,23 +340,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       }
     }
 
-    // use finalraints passed to getUserMedia by default
-    VideoDimensions dimensions = track.currentOptions.params.dimensions;
-
-    if (kIsWeb || lkPlatformIsMobile()) {
-      // getSettings() is only implemented for Web & Mobile
-      try {
-        // try to use getSettings for more accurate resolution
-        final settings = track.mediaStreamTrack.getSettings();
-        if ((settings['width'] is int && settings['width'] as int > 0) &&
-            (settings['height'] is int && settings['height'] as int > 0)) {
-          dimensions = dimensions.copyWith(width: settings['width'] as int);
-          dimensions = dimensions.copyWith(height: settings['height'] as int);
-        }
-      } catch (_) {
-        logger.warning('Failed to call `mediaStreamTrack.getSettings()`');
-      }
-    }
+    final dimensions = Utils.capturedDimensions(track);
 
     logger.fine('Compute encodings with resolution: ${dimensions}, options: ${publishOptions}');
 
@@ -401,18 +385,10 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     Future<lk_models.TrackInfo> negotiate(VideoPublishOptions options) async {
       track.transceiver = await room.engine.createTransceiverRTCRtpSender(track, options, encodings);
 
-      track.codec = options.videoCodec;
-      if (lkBrowser() != BrowserType.firefox) {
-        await room.engine.setPreferredCodec(
-          track.transceiver!,
-          'video',
-          options.videoCodec,
-        );
-      }
-
       await track.setDegradationPreference(
         options.degradationPreference ?? getDefaultDegradationPreference(track.source),
       );
+      await _applyFecProtection(track, options);
 
       if (kIsWeb && lkBrowser() == BrowserType.firefox && track.kind == TrackType.AUDIO) {
         //TOOD:
@@ -497,31 +473,14 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         }
       }
 
-      final transceiverInit = rtc.RTCRtpTransceiverInit(
-        direction: rtc.TransceiverDirection.SendOnly,
-        sendEncodings: encodings,
-      );
-
       logger.fine('publishVideoTrack publisher: ${room.engine.publisher}');
 
-      track.transceiver = await room.engine.publisher?.pc.addTransceiver(
-        track: track.mediaStreamTrack,
-        kind: rtc.RTCRtpMediaType.RTCRtpMediaTypeVideo,
-        init: transceiverInit,
-      );
-
-      track.codec = publishOptions.videoCodec;
-      if (lkBrowser() != BrowserType.firefox) {
-        await room.engine.setPreferredCodec(
-          track.transceiver!,
-          'video',
-          publishOptions.videoCodec,
-        );
-      }
+      track.transceiver = await room.engine.createTransceiverRTCRtpSender(track, publishOptions, encodings);
 
       await track.setDegradationPreference(
         publishOptions.degradationPreference ?? getDefaultDegradationPreference(track.source),
       );
+      await _applyFecProtection(track, publishOptions);
 
       if (kIsWeb && lkBrowser() == BrowserType.firefox && track.kind == TrackType.AUDIO) {
         //TOOD:
@@ -576,6 +535,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     );
 
     return pub;
+  }
+
+  /// Applies the FlexFEC protection of [options] to the senders of [track], or disables it in a room without
+  /// [RoomOptions.enableFlexFec].
+  Future<void> _applyFecProtection(LocalVideoTrack track, VideoPublishOptions options) async {
+    await track.setFecProtection(room.roomOptions.enableFlexFec ? options.fecProtection : FecProtection.disabled);
   }
 
   Future<void> removePublishedTrack(String trackSid, {bool notify = true}) async {
@@ -1050,10 +1015,15 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     }
     final track = publication.track as LocalVideoTrack;
 
-    final backupCodecOpts = publication.backupVideoCodec;
-    if (backupCodecOpts == null) {
+    final backupVideoCodec = publication.backupVideoCodec;
+    if (backupVideoCodec == null) {
       throw Exception('backupCodec settings not specified');
     }
+    // The backup only uses simulcast when the primary track does too. An SVC
+    // primary leaves simulcast on with a single encoding, so the backup's own
+    // setting is what keeps it to a single stream, which FlexFEC needs.
+    final primarySimulcast = (track.lastPublishOptions ?? room.roomOptions.defaultVideoPublishOptions).simulcast;
+    final backupCodecOpts = backupVideoCodec.copyWith(simulcast: primarySimulcast && backupVideoCodec.simulcast);
 
     var options = room.roomOptions.defaultVideoPublishOptions;
     options = options.copyWith(simulcast: backupCodecOpts.simulcast);
@@ -1069,14 +1039,14 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       );
     }
 
-    final encodings = Utils.computeTrackBackupEncodings(track, backupCodecOpts);
+    final dimensions = Utils.capturedDimensions(track);
+    final encodings = Utils.computeTrackBackupEncodings(track, backupCodecOpts, dimensions: dimensions);
     if (encodings == null) {
       logger.fine('backup codec has been disabled, ignoring request to add additional codec for track');
       return;
     }
 
     final simulcastTrack = track.addSimulcastTrack(backupCodec, encodings);
-    final dimensions = track.currentOptions.params.dimensions;
 
     final layers = Utils.computeVideoLayers(dimensions, encodings, isSVCCodec(backupCodec));
 
@@ -1089,8 +1059,9 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     );
 
     // the backup codec publishes over its own sender, so it needs the same
-    // degradation preference the primary sender resolved to.
+    // degradation preference and FlexFEC protection the primary sender uses.
     await track.applyDegradationPreference(simulcastTrack.sender);
+    await track.applyFecProtection(simulcastTrack.sender);
 
     final cid = simulcastTrack.sender!.senderId;
 
