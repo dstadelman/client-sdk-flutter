@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // disconnect() and Room.dispose() end a connect() that still runs, whatever it waits for: it
-// fails at once, tries no other region, and leaves no socket open that could join the server.
+// fails at once, tries no other region, and leaves no socket or peer connection open, also not one
+// that is ready only later. The same for a reconnect that still runs.
 
 @Timeout(Duration(seconds: 10))
 library;
@@ -30,6 +31,7 @@ import 'package:livekit_client/src/support/http_client.dart';
 import 'package:livekit_client/src/support/region_url_provider.dart';
 import 'package:livekit_client/src/support/websocket.dart';
 import '../mock/e2e_container.dart';
+import '../mock/peerconnection_mock.dart';
 import '../mock/websocket_mock.dart';
 
 const cloudUri = 'wss://test.livekit.cloud';
@@ -42,11 +44,26 @@ void main() {
   late Room room;
   late MockWebSocketConnector ws;
 
+  final peerConnections = <MockPeerConnection>[];
+
+  // When set, a peer connection is ready only once it completes.
+  Future<void>? peerConnectionGate;
+
   // What the validate request and the region lookup answer.
   late Future<http.Response> Function(http.Request request) answer;
 
   setUp(() {
-    container = E2EContainer();
+    resetMockDataChannels();
+    peerConnections.clear();
+    peerConnectionGate = null;
+    container = E2EContainer(
+      peerConnectionCreate: (Map<String, dynamic> configuration, [Map<String, dynamic>? constraints]) async {
+        await peerConnectionGate;
+        final pc = await MockPeerConnection.create(configuration, constraints ?? const {});
+        peerConnections.add(pc as MockPeerConnection);
+        return pc;
+      },
+    );
     room = container.room;
     ws = container.wsConnector;
     answer = (_) async => http.Response('success', 200);
@@ -153,6 +170,52 @@ void main() {
 
     await container.connectRoom();
     expect(room.connectionState, ConnectionState.connected);
+  });
+
+  test('disconnect() while the peer connections are made closes the ones that are ready later', () async {
+    final events = <RoomEvent>[];
+    final cancel = room.events.listen(events.add);
+    final made = Completer<void>();
+    peerConnectionGate = made.future;
+    final ended = expectEnded(room.connect(cloudUri, token));
+    await settle();
+    await container.answerJoin();
+    await settle();
+
+    await room.disconnect();
+    await ended;
+    made.complete();
+    await settle();
+    await cancel();
+
+    expect(peerConnections, isNotEmpty);
+    expect(peerConnections.where((pc) => !pc.closed), isEmpty, reason: 'nothing else would close them');
+    expect(container.engine.publisher, isNull);
+    expect(container.engine.subscriber, isNull);
+    expect(room.localParticipant, isNull);
+    expect(events.whereType<RoomConnectedEvent>(), isEmpty);
+    expect(events.whereType<RoomDisconnectedEvent>(), hasLength(1));
+
+    peerConnectionGate = null;
+    await container.connectRoom();
+    expect(room.connectionState, ConnectionState.connected);
+  });
+
+  test('disconnect() while a resume opens its socket closes the socket that opens later', () async {
+    await container.connectRoom();
+    final handshake = Completer<void>();
+    ws.connectGate = handshake.future;
+    ws.onDispose();
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(isResumeUri(ws.uri!), isTrue);
+
+    await room.disconnect();
+    handshake.complete();
+    await settle();
+
+    expect(ws.sockets, hasLength(2), reason: 'the first connection, and the resume');
+    expect(ws.sockets.last.isDisposed, isTrue, reason: 'the server would keep the person in the room');
+    expect(room.connectionState, ConnectionState.disconnected);
   });
 
   test('disconnect() while a full reconnect opens its socket closes the socket that opens later', () async {

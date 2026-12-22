@@ -585,10 +585,19 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         'serverVersion: ${event.response.serverVersion}',
       );
 
-      _localParticipant ??= await LocalParticipant.createFromInfo(
-        room: this,
-        info: event.response.participant,
-      );
+      // disconnect() can run during each wait below. It tore this session down, so nothing of it
+      // comes back after that.
+      if (_localParticipant == null) {
+        final participant = await LocalParticipant.createFromInfo(
+          room: this,
+          info: event.response.participant,
+        );
+        if (engine.isClosed) {
+          await participant.dispose();
+          return;
+        }
+        _localParticipant = participant;
+      }
 
       if (engine.isFullReconnectInProgress) {
         await _localParticipant!.updateFromInfo(event.response.participant);
@@ -662,6 +671,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       final joinedParticipants = await _participantUpdateLock.synchronized(() async {
         final participants = <RemoteParticipant>[];
         for (final info in event.response.otherParticipants) {
+          if (engine.isClosed) break;
           logger.fine(
             'Creating RemoteParticipant: sid = ${info.sid}(identity:${info.identity}) '
             'tracks:${info.tracks.map((e) => e.sid)}',
@@ -678,6 +688,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         await e2eeManager!.keyProvider.setSifTrailer(Uint8List.fromList(event.response.sifTrailer));
       }
 
+      if (engine.isClosed) return;
       logger.fine('Room Connect completed');
 
       events.emit(RoomConnectedEvent(room: this, metadata: _metadata));
