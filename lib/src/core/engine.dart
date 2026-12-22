@@ -1041,19 +1041,29 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     return null;
   }
 
-  Future<void> _createPeerConnections(RTCConfiguration rtcConfiguration) async {
-    publisher = await Transport.create(
-      _peerConnectionCreate,
-      rtcConfig: rtcConfiguration,
-      connectOptions: connectOptions,
-    );
-
-    if (!_singlePCMode) {
-      subscriber = await Transport.create(
+  /// [gone] tells whether the connection they are for was cleaned up meanwhile. A peer connection
+  /// that is ready only after that is closed again, as nothing else would close it.
+  Future<void> _createPeerConnections(RTCConfiguration rtcConfiguration, {required bool Function() gone}) async {
+    Future<Transport?> create() async {
+      final transport = await Transport.create(
         _peerConnectionCreate,
         rtcConfig: rtcConfiguration,
         connectOptions: connectOptions,
       );
+      if (!gone()) return transport;
+      await transport.dispose();
+      return null;
+    }
+
+    final singlePC = _singlePCMode;
+    final newPublisher = await create();
+    if (newPublisher == null) return;
+    publisher = newPublisher;
+
+    if (!singlePC) {
+      final newSubscriber = await create();
+      if (newSubscriber == null) return;
+      subscriber = newSubscriber;
     }
 
     publisher?.pc.onIceCandidate = (rtc.RTCIceCandidate candidate) {
@@ -2005,6 +2015,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   void _setUpSignalListeners() => _signalListener
     ..on<SignalJoinResponseEvent>((event) async {
+      // disconnect() can run during each wait below.
+      final connection = _signalConnectionId;
+      bool gone() => _isClosed || connection != _signalConnectionId;
+
       // create peer connections
       _subscriberPrimary = event.response.subscriberPrimary;
       // Derive single PC mode from the actual signal path, not just the option.
@@ -2031,8 +2045,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         serverProvidedIceServers: _serverProvidedIceServers,
       );
 
+      if (gone()) return;
       if (publisher == null && subscriber == null) {
-        await _createPeerConnections(rtcConfiguration);
+        await _createPeerConnections(rtcConfiguration, gone: gone);
+        if (gone()) return;
       }
 
       if (_singlePCMode || !_subscriberPrimary || event.response.fastPublish) {

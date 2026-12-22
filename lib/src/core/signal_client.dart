@@ -198,6 +198,8 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
 
     logger.fine('SignalClient connecting with url: ${rtcUri.redactingAccessToken}');
 
+    // cleanUp() or a newer connect() ran while this one dialed.
+    var replaced = false;
     abort.throwIfAborted();
     try {
       if (reconnect == true) {
@@ -228,11 +230,20 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
         networkOptions: roomOptions.networkOptions,
       );
       try {
-        _ws = await abort.guard(dial.timeout(connectOptions.timeouts.connection));
+        final ws = await abort.guard(dial.timeout(connectOptions.timeouts.connection));
+        if (socketId != _socketId) {
+          replaced = true;
+          throw ConnectException(
+            'the signal connection was closed while its socket opened',
+            reason: ConnectionErrorReason.InternalError,
+          );
+        }
+        _ws = ws;
       } catch (_) {
-        // A dial that timed out or was aborted can still open later. The SDK
-        // gave up on that socket, so nothing it reports applies, not even
-        // before the next connect() or cleanUp().
+        // A dial that timed out or was aborted can still open later, and one
+        // that was replaced has opened. The SDK gave up on that socket, so
+        // nothing it reports applies, not even before the next connect() or
+        // cleanUp().
         if (socketId == _socketId) _socketId++;
         // Its join could also reach the server after the next one, and the server would then close
         // the next one as a duplicate identity: the connector stops a dial still in flight. A socket
@@ -262,7 +273,7 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
       }
 
       // Skip validation if reconnect mode, or if nobody waits for this connect any more
-      if (reconnect || abort.isAborted) rethrow;
+      if (reconnect || abort.isAborted || replaced) rethrow;
 
       // Attempt Validation
       var finalError = socketError;
