@@ -32,6 +32,7 @@ import '../managers/event.dart';
 import '../options.dart';
 import '../proto/livekit_models.pb.dart' as lk_models;
 import '../proto/livekit_rtc.pb.dart' as lk_rtc;
+import '../support/abort_token.dart';
 import '../support/disposable.dart';
 import '../support/http_client.dart';
 import '../support/platform.dart';
@@ -137,6 +138,7 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
   @internal
   bool get useV1SignalPath => _useV1SignalPath;
 
+  /// [abort] ends this connect before its socket is open, and closes a socket that opens later.
   @internal
   Future<void> connect(
     String uriString,
@@ -145,7 +147,9 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
     required RoomOptions roomOptions,
     bool reconnect = false,
     lk_models.ReconnectReason? reconnectReason,
+    AbortToken? abort,
   }) async {
+    abort ??= AbortToken();
     if (!kIsWeb && !lkPlatformIsTest()) {
       _connectivityResult = await Connectivity().checkConnectivity();
       // One subscription for the life of this client, so no change falls between two of them.
@@ -194,6 +198,7 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
 
     logger.fine('SignalClient connecting with url: ${rtcUri.redactingAccessToken}');
 
+    abort.throwIfAborted();
     try {
       if (reconnect == true) {
         _connectionState = ConnectionState.reconnecting;
@@ -204,6 +209,7 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
       }
       // Clean up existing socket
       await cleanUp();
+      abort.throwIfAborted();
       // Attempt to connect. Callbacks carry the id of the socket they belong to
       // so a late report from a replaced socket is ignored.
       final socketId = ++_socketId;
@@ -222,11 +228,11 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
         networkOptions: roomOptions.networkOptions,
       );
       try {
-        _ws = await dial.timeout(connectOptions.timeouts.connection);
+        _ws = await abort.guard(dial.timeout(connectOptions.timeouts.connection));
       } catch (_) {
-        // A dial that timed out can still open later. The SDK gave up on that
-        // socket, so nothing it reports applies, not even before the next
-        // connect() or cleanUp().
+        // A dial that timed out or was aborted can still open later. The SDK
+        // gave up on that socket, so nothing it reports applies, not even
+        // before the next connect() or cleanUp().
         if (socketId == _socketId) _socketId++;
         // Its join could also reach the server after the next one, and the server would then close
         // the next one as a duplicate identity: the connector stops a dial still in flight. A socket
@@ -255,8 +261,8 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
         rethrow;
       }
 
-      // Skip validation if reconnect mode
-      if (reconnect) rethrow;
+      // Skip validation if reconnect mode, or if nobody waits for this connect any more
+      if (reconnect || abort.isAborted) rethrow;
 
       // Attempt Validation
       var finalError = socketError;
@@ -273,12 +279,14 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
                 forceSecure: rtcUri.isSecureScheme,
               );
 
-        final validateResponse = await sdkHttpGet(
-          validateUri,
-          headers: {
-            'Authorization': 'Bearer $token',
-          },
-          networkOptions: roomOptions.networkOptions,
+        final validateResponse = await abort.guard(
+          sdkHttpGet(
+            validateUri,
+            headers: {
+              'Authorization': 'Bearer $token',
+            },
+            networkOptions: roomOptions.networkOptions,
+          ),
         );
         if (useV1 && validateResponse.statusCode == 404) {
           finalError = ConnectException(
