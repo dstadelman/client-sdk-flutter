@@ -73,6 +73,34 @@ void main() {
       expect(await future2, 42);
     });
 
+    test('a call made as an operation ends waits behind the ones made before it', () async {
+      final runner = SerialRunner<int>();
+      final order = <String>[];
+      final running = Completer<void>();
+
+      Future<void> loop() async {
+        await runner.run(() async {
+          await running.future;
+          return 1;
+        });
+        await runner.run(() async {
+          order.add('loop');
+          return 2;
+        });
+      }
+
+      final looping = loop();
+      final waiting = runner.run(() async {
+        order.add('waiting');
+        return 3;
+      });
+      running.complete();
+      await Future.wait([looping, waiting]);
+
+      expect(order, ['waiting', 'loop']);
+      expect(runner.isRunning, isFalse);
+    });
+
     test('propagates errors to caller', () async {
       final runner = SerialRunner<int>();
       await expectLater(

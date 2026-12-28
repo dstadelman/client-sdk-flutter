@@ -117,8 +117,11 @@ class FakeMediaStreamTrack implements rtc.MediaStreamTrack {
   @override
   Future<void> setTorch(bool torch) async {}
 
+  /// Whether [stop] ended the track. The native side has no track with this [id] any more then.
+  bool stopped = false;
+
   @override
-  Future<void> stop() async {}
+  Future<void> stop() async => stopped = true;
 
   @override
   Future<bool> switchCamera() async => false;

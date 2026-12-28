@@ -19,6 +19,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import 'package:collection/collection.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
 
@@ -179,12 +180,29 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
 
     final shouldStopOnFailure = !track.isActive;
     try {
-      // Start capture before signaling so create-time audio processing failures
-      // abort publish without creating a server-side publication.
-      await track.start();
+      // A microphone that muting closed is published without a media track and with its sender turned off: it stays
+      // closed, and nothing can be sent before unmuting opens it.
+      final closed = track.captureEndedByMute;
+      if (closed) {
+        for (final encoding in encodings) {
+          encoding.active = false;
+        }
+        track.transceiver = await room.engine.createTransceiverRTCRtpSender(
+          track,
+          publishOptions,
+          encodings,
+          withoutMedia: true,
+        );
+        track.closedSender = track.sender;
+      } else {
+        // Start capture before signaling so create-time audio processing failures
+        // abort publish without creating a server-side publication.
+        await track.start();
+      }
 
       final req = lk_rtc.AddTrackRequest(
-        cid: track.getCid(),
+        // The server finds the media section of the track by this id. Without a media track, the offer names the sender.
+        cid: closed ? track.sender!.senderId : track.getCid(),
         name: publishOptions.name ?? AudioPublishOptions.defaultMicrophoneName,
         type: track.kind.toPBType(),
         source: track.source.toPBType(),
@@ -202,7 +220,9 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       ]);
 
       Future<lk_models.TrackInfo> negotiate(AudioPublishOptions options) async {
-        track.transceiver = await room.engine.createTransceiverRTCRtpSender(track, options, encodings);
+        if (!closed) {
+          track.transceiver = await room.engine.createTransceiverRTCRtpSender(track, options, encodings);
+        }
         await room.engine.negotiate();
         return lk_models.TrackInfo();
       }
@@ -217,16 +237,18 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       } else {
         trackInfo = await room.engine.addTrack(req, connection: connection);
 
-        final transceiverInit = rtc.RTCRtpTransceiverInit(
-          direction: rtc.TransceiverDirection.SendOnly,
-          sendEncodings: encodings,
-        );
-        // addTransceiver cannot pass in a kind parameter due to a bug in flutter-webrtc (web)
-        track.transceiver = await room.engine.publisher?.pc.addTransceiver(
-          track: track.mediaStreamTrack,
-          kind: rtc.RTCRtpMediaType.RTCRtpMediaTypeAudio,
-          init: transceiverInit,
-        );
+        if (!closed) {
+          final transceiverInit = rtc.RTCRtpTransceiverInit(
+            direction: rtc.TransceiverDirection.SendOnly,
+            sendEncodings: encodings,
+          );
+          // addTransceiver cannot pass in a kind parameter due to a bug in flutter-webrtc (web)
+          track.transceiver = await room.engine.publisher?.pc.addTransceiver(
+            track: track.mediaStreamTrack,
+            kind: rtc.RTCRtpMediaType.RTCRtpMediaTypeAudio,
+            init: transceiverInit,
+          );
+        }
 
         await room.engine.negotiate();
       }
@@ -547,6 +569,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     logger.finer('Unpublish track sid: $trackSid, notify: $notify');
     final pub = trackPublications.remove(trackSid);
     if (pub == null) {
+      final leftover = _tracksToRePublish.firstWhereOrNull((left) => left.sid == trackSid);
+      if (leftover != null) {
+        _tracksToRePublish.remove(leftover);
+        await _unpublishLeftover(leftover, notify: notify);
+        return;
+      }
       logger.warning('Publication not found $trackSid');
       return;
     }
@@ -677,54 +705,61 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   Future<void> rePublishTracksAfterRestart(int connection) => _rePublishTracks(connection);
 
   Future<void> _rePublishTracks(int connection) => _rePublishRunner.run(() async {
-    bool superseded() => room.engine.signalConnectionId != connection;
     for (final pub in trackPublications.values.toList()) {
       if (!_tracksToRePublish.any((left) => left.track == pub.track)) _tracksToRePublish.add(pub);
     }
     trackPublications.clear();
     while (_tracksToRePublish.isNotEmpty) {
-      // The room closed: the disconnect ends the session, and its cleanup unpublishes the tracks left.
+      // The room closed: the disconnect ends the session, and its cleanup unpublishes the tracks left. Only a closed
+      // engine means that: the connection state also reads disconnected while a dropped signal socket reconnects, and
+      // the remaining tracks must still be republished then.
       if (room.engine.isClosed) return;
-      if (superseded()) return;
-      final track = _tracksToRePublish.first;
-      // one track failing to republish must not leave the others unpublished
-      try {
-        // Bound to the connection: a newer full reconnect can start while this publish waits its turn or starts
-        // the track, and the publish must then fail rather than go out on the newer connection.
-        LocalTrackPublication? published;
-        if (track.track is LocalAudioTrack) {
-          final audioTrack = track.track as LocalAudioTrack;
-          published = await _publishRunner.run(() => _publishAudioTrack(audioTrack, connection: connection));
-        } else if (track.track is LocalVideoTrack) {
-          final videoTrack = track.track as LocalVideoTrack;
-          // a full reconnect replaced the peer connection, so any simulcast
-          // codec senders the track still holds belong to the old one
-          videoTrack.clearSimulcastState();
-          published = await _publishRunner.run(() => _publishVideoTrack(videoTrack, connection: connection));
-        }
-        // unpublishAllTracks took the track while it was published again
-        if (!_tracksToRePublish.remove(track) && published != null) {
-          await removePublishedTrack(published.sid);
-        }
-      } catch (error, stackTrace) {
-        logger.warning('Failed to re-publish ${track.source} track ${track.sid}: $error', error, stackTrace);
-        // The room closed while the track was republished: the disconnect ends the session, so neither this track
-        // nor the ones after it are republished, and the room's cleanup unpublishes them. Only a closed engine means
-        // that: the connection state also reads disconnected while a dropped signal socket reconnects, and the
-        // remaining tracks must still be republished then.
-        if (room.engine.isClosed) return;
-        // A newer full reconnect replaced the connection this publish waited on. It publishes the track again.
-        if (superseded()) return;
-        // unpublishAllTracks took the track while it was published again, and reported it
-        if (!_tracksToRePublish.remove(track)) continue;
-        // The publish failed after registering the replacement (a processor's onPublish threw, for example), so the
-        // track is still published.
-        if (trackPublications.values.any((pub) => pub.track == track.track)) continue;
-        // the publication is gone, so tell apps that track their tracks through events
-        [events, room.events].emit(LocalTrackUnpublishedEvent(participant: this, publication: track));
-      }
+      // A newer full reconnect replaced the connection. It publishes the tracks left.
+      if (_replaced(connection)) return;
+      final pub = _tracksToRePublish.first;
+      await _publishRunner.run(() => _rePublishTrack(pub, connection));
     }
   });
+
+  // Publishes the track of [pub] again and takes [pub] off _tracksToRePublish, unless the room closed or a newer full
+  // reconnect took over. Runs on _publishRunner as a whole: a mute or unmute that waits for it then finds the track
+  // either published again or given up.
+  Future<LocalTrackPublication?> _rePublishTrack(LocalTrackPublication pub, int connection) async {
+    // unpublished while it waited its turn
+    if (!_tracksToRePublish.contains(pub)) return null;
+    // one track failing to republish must not leave the others unpublished
+    try {
+      // Bound to the connection: a newer full reconnect can start while this publish waits its turn or starts
+      // the track, and the publish must then fail rather than go out on the newer connection.
+      LocalTrackPublication? published;
+      final track = pub.track;
+      if (track is LocalAudioTrack) {
+        published = await _publishAudioTrack(track, connection: connection);
+      } else if (track is LocalVideoTrack) {
+        // a full reconnect replaced the peer connection, so any simulcast
+        // codec senders the track still holds belong to the old one
+        track.clearSimulcastState();
+        published = await _publishVideoTrack(track, connection: connection);
+      }
+      // unpublishAllTracks took the track while it was published again
+      if (!_tracksToRePublish.remove(pub) && published != null) {
+        await removePublishedTrack(published.sid);
+      }
+      return published;
+    } catch (error, stackTrace) {
+      logger.warning('Failed to re-publish ${pub.source} track ${pub.sid}: $error', error, stackTrace);
+      // Neither this track nor the ones after it are republished here, see _rePublishTracks.
+      if (room.engine.isClosed || _replaced(connection)) return null;
+      // unpublishAllTracks took the track while it was published again, and reported it
+      if (!_tracksToRePublish.remove(pub)) return null;
+      // The publish failed after registering the replacement (a processor's onPublish threw, for example), so the
+      // track is still published.
+      if (trackPublications.values.any((other) => other.track == pub.track)) return null;
+      // the publication is gone, so tell apps that track their tracks through events
+      [events, room.events].emit(LocalTrackUnpublishedEvent(participant: this, publication: pub));
+      return null;
+    }
+  }
 
   /// Publish a new data payload to the room.
   /// @param reliable, when true, data will be sent reliably.
@@ -889,6 +924,11 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     CameraCaptureOptions? cameraCaptureOptions,
     ScreenShareCaptureOptions? screenShareCaptureOptions,
   }) {
+    // Silences the track at once. The queue can hold a publish that waits for the server's answer, and the mute
+    // itself only runs after it.
+    if (!enabled && source != TrackSource.screenShareVideo) {
+      unawaited(_publicationOf(source)?.track?.disable());
+    }
     return _publishRunner.run(() async {
       if (TrackSource.screenShareVideo == source && lkPlatformIsWebMobile()) {
         throw TrackCreateException('Screen sharing is not supported on mobile devices');
@@ -896,7 +936,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
 
       logger.fine('setSourceEnabled(source: $source, enabled: $enabled)');
 
-      final publication = getTrackPublicationBySource(source);
+      final publication = _publicationOf(source);
       if (publication != null) {
         final stopOnMute = switch (publication.source) {
           TrackSource.camera => cameraCaptureOptions?.stopCameraCaptureOnMute ?? true,
@@ -962,6 +1002,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       return null;
     });
   }
+
+  // The publication of [source], also while its track waits to be published again after a full reconnect. Muting or
+  // unmuting it then decides the state the track is published in. Without it a mute would do nothing, and the track
+  // would go out unmuted.
+  LocalTrackPublication? _publicationOf(TrackSource source) =>
+      getTrackPublicationBySource(source) ?? _tracksToRePublish.firstWhereOrNull((pub) => pub.source == source);
 
   bool _allParticipantsAllowed = true;
   List<ParticipantTrackPermission> _participantTrackPermissions = [];

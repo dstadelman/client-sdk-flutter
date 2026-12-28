@@ -744,13 +744,15 @@ class Transport extends Disposable {
   /// transceiver is found by its mid, the preferences would then miss it.
   @internal
   Future<rtc.RTCRtpTransceiver> addTransceiver({
-    required rtc.MediaStreamTrack track,
+    required rtc.MediaStreamTrack? track,
     required rtc.RTCRtpMediaType kind,
     required rtc.RTCRtpTransceiverInit init,
     List<rtc.RTCRtpCodecCapability>? codecPreferences,
   }) => _offerLock.synchronized(() async {
     if (isDisposed) throw UnexpectedConnectionState('publisher is closed');
-    final transceiver = await pc.addTransceiver(track: track, kind: kind, init: init);
+    final transceiver = track == null
+        ? await pc.addTransceiver(kind: kind, init: init)
+        : await pc.addTransceiver(track: track, kind: kind, init: init);
     if (codecPreferences != null) {
       try {
         await transceiver.setCodecPreferences(codecPreferences);
