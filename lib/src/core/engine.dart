@@ -56,6 +56,10 @@ import 'transport.dart';
 
 const maxRetryDelay = 7000;
 
+/// Failed dials in a row after which a resume becomes a full reconnect. The session is still there to resume, but only
+/// a full reconnect asks for another region.
+const _maxFailedResumeDials = 3;
+
 const defaultRetryDelaysInMs = [
   0,
   300,
@@ -1610,9 +1614,12 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       final fullReconnectRequested = recoverable && abort.reason is _FullReconnectRequested;
       if (!fullReconnectRequested) _reconnectAttempts = _reconnectAttempts + 1;
       logger.fine('attemptReconnect: ${fullReconnect ? 'full reconnect' : 'resume'} failed: $error');
-      if (fullReconnect || fullReconnectRequested || error is WebSocketException || error is MediaConnectException) {
+      // A dial that failed never reached the session, which can still be resumed. It fails at once when the
+      // device has just lost its network and the platform has not reported that yet.
+      final gaveUpResuming = error is WebSocketException && _reconnectAttempts >= _maxFailedResumeDials;
+      if (fullReconnect || fullReconnectRequested || gaveUpResuming || error is MediaConnectException) {
         // a failed full reconnect stays a full reconnect. A resume that failed
-        // at the transport or media layer cannot be resumed again. Set without the setter, this
+        // at the media layer cannot be resumed again. Set without the setter, this
         // attempt has already ended and nothing waits for a request any more.
         _fullReconnectOnNext = true;
       }
