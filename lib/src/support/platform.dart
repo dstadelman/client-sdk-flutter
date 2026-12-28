@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
+
 import 'platform/io.dart' if (dart.library.js_interop) 'platform/web.dart';
 
 // Returns the current platform which works for both web and devices.
@@ -44,6 +46,13 @@ bool lkPlatformIsDesktop() => [
 /// returns. Android again once a WebRTC release has that fix.
 bool lkPlatformSupportsExplicitAudioRecordingStart() =>
     !lkPlatformIsTest() && [PlatformType.iOS, PlatformType.macOS].contains(lkPlatform());
+
+/// Whether the microphone stays closed while its track is published with a sender that is turned off.
+///
+/// On Android it does. On Apple a media section that may send audio initializes the recording, whatever its
+/// encodings say (`WebRtcVoiceSendChannel::SetSend`), and the audio engine then opens its input
+/// (`AudioEngineDevice::InitRecording`). No other platform was checked.
+bool lkPlatformKeepsTurnedOffMicrophoneClosed() => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
 bool lkPlatformSupportsE2EE() => lkE2EESupportedImplementation();
 

@@ -20,6 +20,7 @@
 @Timeout(Duration(seconds: 10))
 library;
 
+import 'package:flutter/foundation.dart' show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -86,6 +87,7 @@ void main() {
   });
 
   tearDown(() async {
+    debugDefaultTargetPlatformOverride = null;
     await container.dispose();
     messenger.setMockMethodCallHandler(webrtcChannel, null);
     messenger.setMockMethodCallHandler(Native.channel, null);
@@ -194,6 +196,42 @@ void main() {
     expect(participant.audioTrackPublications.single.muted, isTrue);
     expect(unpublished, isEmpty);
   });
+
+  for (final platform in [TargetPlatform.iOS, TargetPlatform.macOS, TargetPlatform.windows]) {
+    test('on ${platform.name} a full reconnect leaves a muted microphone closed and unpublished', () async {
+      debugDefaultTargetPlatformOverride = platform;
+      final mic = _Track('mic');
+      await publish(mic);
+      final other = _Track('other', source: TrackSource.screenShareAudio);
+      await publish(other);
+      await participant.setMicrophoneEnabled(false);
+      final opensBefore = mic.opens;
+      final unpublished = <LocalTrackUnpublishedEvent>[];
+      final listener = room.createListener()..on<LocalTrackUnpublishedEvent>(unpublished.add);
+      addTearDown(listener.dispose);
+
+      final reconnected = room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 3));
+      await fullReconnect();
+      answer(await awaitAddTrackRequest(0));
+      await reconnected;
+
+      expect(addTrackRequests().single.source, lk_models.TrackSource.SCREEN_SHARE_AUDIO);
+      expect((await senders()).single.track, other.mediaStreamTrack, reason: 'any audio sender opens the microphone');
+      expect(mic.opens, opensBefore, reason: 'the microphone stays closed');
+      expect(captures, 0, reason: 'the microphone stays closed');
+      expect(participant.getTrackPublicationBySource(TrackSource.microphone), isNull);
+      expect(unpublished.single.publication.track, mic);
+
+      // Unmuting publishes a new one.
+      final unmuting = participant.setMicrophoneEnabled(true);
+      final request = await awaitAddTrackRequest(1);
+      answer(request);
+      await unmuting;
+      expect(request.muted, isFalse);
+      expect(captures, 1);
+      expect(participant.isMicrophoneEnabled(), isTrue);
+    });
+  }
 
   test('unmuting after that full reconnect opens the microphone on the same publication', () async {
     final mic = _Track('mic');
