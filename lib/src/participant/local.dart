@@ -182,7 +182,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     try {
       // A microphone that muting closed is published without a media track and with its sender turned off: it stays
       // closed, and nothing can be sent before unmuting opens it.
-      final closed = track.captureEndedByMute;
+      final closed = track.captureEndedByMute && lkPlatformKeepsTurnedOffMicrophoneClosed();
       if (closed) {
         for (final encoding in encodings) {
           encoding.active = false;
@@ -727,12 +727,21 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   Future<LocalTrackPublication?> _rePublishTrack(LocalTrackPublication pub, int connection) async {
     // unpublished while it waited its turn
     if (!_tracksToRePublish.contains(pub)) return null;
+    final track = pub.track;
+    // Publishing it would open the microphone. It stays unpublished, and unmuting publishes a new one.
+    if (track is LocalAudioTrack && track.captureEndedByMute && !lkPlatformKeepsTurnedOffMicrophoneClosed()) {
+      logger.info('Not re-publishing the muted ${pub.source} track ${pub.sid}');
+      _tracksToRePublish.remove(pub);
+      // ends the processor it kept for the unmute
+      await track.stop();
+      [events, room.events].emit(LocalTrackUnpublishedEvent(participant: this, publication: pub));
+      return null;
+    }
     // one track failing to republish must not leave the others unpublished
     try {
       // Bound to the connection: a newer full reconnect can start while this publish waits its turn or starts
       // the track, and the publish must then fail rather than go out on the newer connection.
       LocalTrackPublication? published;
-      final track = pub.track;
       if (track is LocalAudioTrack) {
         published = await _publishAudioTrack(track, connection: connection);
       } else if (track is LocalVideoTrack) {
