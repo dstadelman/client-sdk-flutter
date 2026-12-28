@@ -449,6 +449,7 @@ void main() {
       expect(error, isA<WebSocketException>());
       if (status != null) {
         expect(((error as WebSocketException).error as io.WebSocketException).httpStatusCode, status);
+        expect(error.statusCode, status);
       }
       expect(server.requests, ['GET']);
       expect(server.connections, 1);

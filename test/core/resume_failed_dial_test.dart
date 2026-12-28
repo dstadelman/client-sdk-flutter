@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// A resume whose dial fails never reached the server, so the session is still there to resume. This happens when a
-// phone loses its network: the first dial fails at once, before the platform reports the loss. A full reconnect would
-// replace the peer connection and publish every track again for nothing. When the dials keep failing it comes after
-// all, since only a full reconnect asks for another region.
+// A resume whose dial reaches no server leaves the session as it was, still there to resume. This happens when a phone
+// loses its network: the first dial fails at once, before the platform reports the loss. A full reconnect would replace
+// the peer connection and publish every track again for nothing. When the dials keep failing it comes after all, since
+// only a full reconnect asks for another region.
 
 @Timeout(Duration(seconds: 20))
 library;
@@ -78,6 +78,17 @@ void main() {
     await awaitDials(4);
 
     expect(resumes, [true, true, true, false]);
+  });
+
+  // It reached a server, and that one doesn't take the session.
+  test('a refused resume makes the next attempt a full reconnect', () async {
+    ws
+      ..connectError = const WebSocketException('Failed to connect', null, 404)
+      ..connectErrorOnce = true;
+    ws.onDispose();
+    await awaitDials(2);
+
+    expect(resumes, [true, false]);
   });
 
   test('a peer connection that does not come back still makes the next attempt a full reconnect', () async {

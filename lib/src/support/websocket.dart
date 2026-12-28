@@ -19,7 +19,12 @@ import 'websocket/io.dart' if (dart.library.js_interop) 'websocket/web.dart';
 class WebSocketException implements Exception {
   final String message;
   final dynamic error;
-  const WebSocketException(this.message, [this.error]);
+
+  /// The HTTP status of a server that answered the dial and refused it. Null when none answered, and in a browser,
+  /// which does not tell.
+  final int? statusCode;
+
+  const WebSocketException(this.message, [this.error, this.statusCode]);
 }
 
 typedef WebSocketOnData = Function(dynamic data);
