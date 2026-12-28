@@ -184,6 +184,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       // closed, and nothing can be sent before unmuting opens it.
       final closed = track.captureEndedByMute && lkPlatformKeepsTurnedOffMicrophoneClosed();
       if (closed) {
+        final publishedOn = room.engine.signalConnectionId;
         for (final encoding in encodings) {
           encoding.active = false;
         }
@@ -193,7 +194,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
           encodings,
           withoutMedia: true,
         );
-        track.closedSender = track.sender;
+        track.closedSender = (sender: track.sender!, isReplaced: () => _replaced(publishedOn));
       } else {
         // Start capture before signaling so create-time audio processing failures
         // abort publish without creating a server-side publication.
