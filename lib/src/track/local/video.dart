@@ -560,11 +560,15 @@ extension LocalVideoTrackExt on LocalVideoTrack {
   /// Must be called when the track's senders are no longer valid, on unpublish
   /// and before republishing after a full reconnect. Otherwise later publishes
   /// see stale senders and [addSimulcastTrack] rejects the codec as a duplicate
-  /// when the server requests the backup codec again.
+  /// when the server requests the backup codec again, and the first answer to
+  /// the new publish pauses the layers that nobody watched in the last one. With
+  /// all of them paused the server gets no packets, never announces the track,
+  /// and nobody can subscribe to turn them on again.
   @internal
   void clearSimulcastState() {
     simulcastCodecs.clear();
     encodingBackups.clear();
+    subscribedCodecs = [];
   }
 
   Future<void> setDegradationPreference(DegradationPreference preference) async {

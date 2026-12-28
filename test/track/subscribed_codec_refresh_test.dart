@@ -94,6 +94,32 @@ void main() {
       expect(sender.setParametersCalls, 0);
     });
 
+    test('leaves the layers of a new publish alone, whatever the subscribers of the last one wanted', () async {
+      // Nobody watched before the full reconnect. With every layer paused no packet would reach the server, which
+      // announces a track once packets arrive: nobody could ever subscribe to the new one.
+      final track = _createTrack(_FakeSender());
+      track.subscribedCodecs = [
+        lk_rtc.SubscribedCodec(
+          codec: 'vp8',
+          qualities: [
+            for (final quality in [
+              lk_models.VideoQuality.HIGH,
+              lk_models.VideoQuality.MEDIUM,
+              lk_models.VideoQuality.LOW,
+            ])
+              lk_rtc.SubscribedQuality(quality: quality, enabled: false),
+          ],
+        ),
+      ];
+
+      track.clearSimulcastState();
+      final sender = _FakeSender(cachedActive: [true, true, true]);
+      track.transceiver = _FakeTransceiver(sender);
+      await track.refreshSubscribedCodecs();
+
+      expect(sender.setParametersCalls, 0);
+    });
+
     test('does nothing when no subscribed codecs have been recorded', () async {
       final sender = _FakeSender(cachedActive: [true, true, true]);
       final track = _createTrack(sender);
