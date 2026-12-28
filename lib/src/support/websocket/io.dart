@@ -349,7 +349,7 @@ class LiveKitWebSocketIO extends LiveKitWebSocket {
       rethrow;
     } catch (err) {
       logger.severe('[WebSocketIO] did throw $err');
-      throw WebSocketException('Failed to connect', err);
+      throw WebSocketException('Failed to connect', err, err is io.WebSocketException ? err.httpStatusCode : null);
     } finally {
       customClient?.close(force: prepared != null);
       prepared?.release();
