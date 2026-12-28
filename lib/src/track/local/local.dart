@@ -178,8 +178,9 @@ abstract class LocalTrack extends Track {
 
   /// The sender this track was published with while [captureEndedByMute]. It is turned off, and [unmute] turns it on
   /// once it has a media track: WebRTC opens the microphone for a sender that is on, even without a track.
+  /// `isReplaced` says whether a full reconnect replaced its connection.
   @internal
-  rtc.RTCRtpSender? closedSender;
+  ({rtc.RTCRtpSender sender, bool Function() isReplaced})? closedSender;
 
   TrackProcessor? _processor;
 
@@ -233,15 +234,21 @@ abstract class LocalTrack extends Track {
   }
 
   Future<void> _turnOnClosedSender() async {
-    final sender = this.sender;
-    if (sender == null || !identical(sender, closedSender)) return;
-    // On without the track, it would send what the microphone hears and no mute would reach it.
-    if (sender.track == null) throw TrackCreateException('the sender did not take the new track');
-    final parameters = sender.parameters;
-    for (final encoding in parameters.encodings ?? const <rtc.RTCRtpEncoding>[]) {
-      encoding.active = true;
+    final closed = closedSender;
+    if (closed == null || !identical(sender, closed.sender)) return;
+    try {
+      final sender = closed.sender;
+      // On without the track, it would send what the microphone hears and no mute would reach it.
+      if (sender.track == null) throw TrackCreateException('the sender did not take the new track');
+      final parameters = sender.parameters;
+      for (final encoding in parameters.encodings ?? const <rtc.RTCRtpEncoding>[]) {
+        encoding.active = true;
+      }
+      if (!await sender.setParameters(parameters)) throw TrackCreateException('could not turn the sender on');
+    } catch (_) {
+      // The sender went with its connection. The full reconnect publishes the open track on a new one.
+      if (!closed.isReplaced()) rethrow;
     }
-    if (!await sender.setParameters(parameters)) throw TrackCreateException('could not turn the sender on');
     closedSender = null;
   }
 

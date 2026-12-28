@@ -145,8 +145,8 @@ void main() {
     await publishing;
   }
 
-  // Joins again with a full reconnect pending, as after a peer connection failure.
-  Future<void> fullReconnect() async {
+  // Opens the socket of a full reconnect. The server has not answered its join.
+  Future<void> dialFullReconnect() async {
     final handlers = ws.handlers;
     container.engine.setFullReconnectOnNext(true);
     ws.onDispose();
@@ -155,6 +155,11 @@ void main() {
     }
     expect(identical(ws.handlers, handlers), isFalse, reason: 'the SDK never opened a new signal socket');
     ws.sentData.clear();
+  }
+
+  // Joins again with a full reconnect pending, as after a peer connection failure.
+  Future<void> fullReconnect() async {
+    await dialFullReconnect();
     await container.answerJoin();
   }
 
@@ -271,6 +276,39 @@ void main() {
     expect(sender.isSending, isFalse);
     expect(mic.isActive, isFalse, reason: 'the microphone stayed open');
     expect(mic.muted, isTrue);
+  });
+
+  // The sender it was published with after the first full reconnect went with that connection.
+  test('an unmute while a second full reconnect joins opens the microphone, and it goes out open', () async {
+    final mic = _Track('mic');
+    await publish(mic);
+    await participant.setMicrophoneEnabled(false);
+    var reconnected = room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 3));
+    await fullReconnect();
+    answer(await awaitAddTrackRequest(0));
+    await reconnected;
+    final gone = (await senders()).single;
+
+    // The server hasn't answered the second join yet, and the connection of the first is closed.
+    reconnected = room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 3));
+    await dialFullReconnect();
+    gone.replaceTrackError = Exception('the peer connection is closed');
+    await participant.setMicrophoneEnabled(true);
+    expect(mic.isActive, isTrue);
+    expect(mic.muted, isFalse);
+    expect(gone.isSending, isFalse);
+
+    await container.answerJoin();
+    final request = await awaitAddTrackRequest(0);
+    answer(request);
+    await reconnected;
+
+    expect(request.muted, isFalse);
+    expect(captures, 1);
+    final sender = (await senders()).single;
+    expect(sender.track?.id, 'capture-1');
+    expect(sender.isSending, isTrue);
+    expect(participant.isMicrophoneEnabled(), isTrue);
   });
 
   test('a microphone muted without stopping its capture is published again with its track', () async {
