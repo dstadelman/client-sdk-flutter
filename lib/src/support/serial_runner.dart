@@ -19,7 +19,7 @@ import 'dart:async';
 /// When [run] is called while a previous operation is still in progress,
 /// the new call waits for the previous one to complete before executing.
 /// This prevents race conditions from concurrent calls to the same
-/// async operation.
+/// async operation. Calls execute in the order they were made.
 ///
 /// Equivalent to the Swift SDK's `SerialRunnerActor`.
 class SerialRunner<T> {
@@ -35,17 +35,17 @@ class SerialRunner<T> {
   /// Errors from [block] propagate to the caller only, not to
   /// subsequent waiters.
   Future<T> run(Future<T> Function() block) async {
-    while (_pending != null) {
-      await _pending;
-    }
-
+    // Each call waits for the one before it. Were they all to wait for the running one, a call made as that one
+    // ends could go ahead of them.
+    final previous = _pending;
     final completer = Completer<void>();
-    _pending = completer.future;
+    final own = _pending = completer.future;
     try {
+      if (previous != null) await previous;
       return await block();
     } finally {
       completer.complete();
-      _pending = null;
+      if (identical(_pending, own)) _pending = null;
     }
   }
 }

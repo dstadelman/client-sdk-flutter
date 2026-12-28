@@ -2372,12 +2372,14 @@ extension EnginePrivateMethods on Engine {
 }
 
 extension EngineInternalMethods on Engine {
+  /// Adds a transceiver that sends [track], [withoutMedia] with a sender that has no media track yet.
   @internal
   Future<rtc.RTCRtpTransceiver> createTransceiverRTCRtpSender(
     LocalTrack track,
     PublishOptions opts,
-    List<rtc.RTCRtpEncoding>? encodings,
-  ) async {
+    List<rtc.RTCRtpEncoding>? encodings, {
+    bool withoutMedia = false,
+  }) async {
     final publisher = this.publisher;
     if (publisher == null) {
       throw UnexpectedConnectionState('publisher is closed');
@@ -2395,7 +2397,7 @@ extension EngineInternalMethods on Engine {
         ? await preferredCodecs('video', videoCodec, removeFlexFec: !roomOptions.enableFlexFec)
         : null;
     return publisher.addTransceiver(
-      track: track.mediaStreamTrack,
+      track: withoutMedia ? null : track.mediaStreamTrack,
       kind: track is LocalVideoTrack
           ? rtc.RTCRtpMediaType.RTCRtpMediaTypeVideo
           : rtc.RTCRtpMediaType.RTCRtpMediaTypeAudio,

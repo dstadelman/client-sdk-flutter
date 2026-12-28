@@ -17,6 +17,7 @@ import 'dart:async';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'datachannel_mock.dart';
+import 'mediastream_mock.dart';
 
 List<MockDataChannel> _dataChannels = [];
 
@@ -51,7 +52,12 @@ void resetMockDataChannels() {
   mockReportsSelectedPair = true;
   mockPairReportsHaveUfrags = true;
   mockEchoReliableChannel = false;
+  mockStoppedTracksAreGone = false;
 }
+
+/// Whether adding a transceiver for a stopped [FakeMediaStreamTrack] fails, as on Android, where stopping a track
+/// removes it from the native side. Reset by [resetMockDataChannels].
+bool mockStoppedTracksAreGone = false;
 
 /// Whether a new reliable channel the SDK creates receives what it sends, as the
 /// server forwards it back on a single peer connection. The pair of channels of
@@ -269,8 +275,15 @@ class MockPeerConnection extends RTCPeerConnection {
     RTCRtpMediaType? kind,
     RTCRtpTransceiverInit? init,
   }) async {
+    if (mockStoppedTracksAreGone && track is FakeMediaStreamTrack && track.stopped) {
+      throw Exception('addTransceiver(): track is null');
+    }
     final transceiver = MockRtpTransceiver(
-      MockRtpSender(track, senderId: 'sender-${_addedTransceivers.length}'),
+      MockRtpSender(
+        track,
+        senderId: 'sender-${_addedTransceivers.length}',
+        parameters: RTCRtpParameters(encodings: init?.sendEncodings),
+      ),
       id: 'mid-${_addedTransceivers.length}',
       kind: track?.kind ?? (kind == RTCRtpMediaType.RTCRtpMediaTypeAudio ? 'audio' : 'video'),
       direction: init?.direction ?? TransceiverDirection.SendRecv,
@@ -474,7 +487,8 @@ a=rtpmap:32 MPV/90000
 }
 
 class MockRtpSender implements RTCRtpSender {
-  MockRtpSender(this.track, {this.senderId = 'sender'});
+  MockRtpSender(this.track, {this.senderId = 'sender', RTCRtpParameters? parameters})
+    : _parameters = parameters ?? RTCRtpParameters(encodings: []);
 
   @override
   final String senderId;
@@ -482,8 +496,29 @@ class MockRtpSender implements RTCRtpSender {
   @override
   MediaStreamTrack? track;
 
+  /// While set, [replaceTrack] throws it.
+  Object? replaceTrackError;
+
   @override
-  Future<void> replaceTrack(MediaStreamTrack? track) async => this.track = track;
+  Future<void> replaceTrack(MediaStreamTrack? track) async {
+    final error = replaceTrackError;
+    if (error != null) throw error;
+    this.track = track;
+  }
+
+  RTCRtpParameters _parameters;
+
+  @override
+  RTCRtpParameters get parameters => _parameters;
+
+  @override
+  Future<bool> setParameters(RTCRtpParameters parameters) async {
+    _parameters = parameters;
+    return true;
+  }
+
+  /// Whether media is sent. WebRTC opens the microphone for an active audio sender even when it has no track.
+  bool get isSending => _parameters.encodings!.any((encoding) => encoding.active);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
