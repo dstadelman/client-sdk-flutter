@@ -53,7 +53,6 @@ void main() {
   late Room room;
   late LocalParticipant participant;
   late MockWebSocketConnector ws;
-  late List<MockPeerConnection> peerConnections;
   late int captures;
 
   setUp(() async {
@@ -72,14 +71,7 @@ void main() {
     messenger.setMockMethodCallHandler(Native.channel, (call) async => true);
     resetMockDataChannels();
     mockStoppedTracksAreGone = true;
-    peerConnections = [];
-    container = E2EContainer(
-      peerConnectionCreate: (configuration, [Map<String, dynamic>? constraints]) async {
-        final pc = await MockPeerConnection.create(configuration, constraints) as MockPeerConnection;
-        peerConnections.add(pc);
-        return pc;
-      },
-    );
+    container = E2EContainer();
     room = container.room;
     ws = container.wsConnector;
     await container.connectRoom(connectOptions: const ConnectOptions(timeouts: _timeouts));
@@ -164,7 +156,7 @@ void main() {
   }
 
   Future<List<MockRtpSender>> senders() async => [
-    for (final transceiver in await peerConnections.last.getTransceivers())
+    for (final transceiver in await container.engine.publisher!.pc.getTransceivers())
       if (transceiver.sender case final MockRtpSender sender) sender,
   ];
 
