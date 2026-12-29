@@ -701,6 +701,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     ..on<EngineResumedEvent>((event) async {
       // re-send tracks permissions
       localParticipant?.sendTrackSubscriptionPermissions();
+      _resendTrackSettings();
       events.emit(const RoomReconnectedEvent());
       notifyListeners();
     })
@@ -747,13 +748,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       // A newer full reconnect republishes what is left and reports the reconnect itself.
       if (engine.isClosed || superseded() || connectionState != ConnectionState.connected) return;
 
-      for (var participant in _remoteParticipants.toList()) {
-        for (var pub in participant.trackPublications.values.toList()) {
-          if (pub.subscribed) {
-            pub.sendUpdateTrackSettings();
-          }
-        }
-      }
+      _resendTrackSettings();
       events.emit(const RoomReconnectedEvent());
       notifyListeners();
     })
@@ -1241,6 +1236,17 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
     emitWhenConnected(ParticipantDisconnectedEvent(participant: participant));
     return true;
+  }
+
+  /// Sends the settings of every subscribed track again. A new session does not have them, and after
+  /// a resume the server may miss the last ones: what is sent just before the signal connection is
+  /// seen as lost never arrives.
+  void _resendTrackSettings() {
+    for (final participant in _remoteParticipants.toList()) {
+      for (final publication in participant.trackPublications.values.toList()) {
+        if (publication.subscribed) publication.sendUpdateTrackSettings();
+      }
+    }
   }
 
   Future<void> _sendSyncState() async {
