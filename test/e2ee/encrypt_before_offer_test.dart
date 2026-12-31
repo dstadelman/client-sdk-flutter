@@ -18,6 +18,8 @@
 @Timeout(Duration(seconds: 10))
 library;
 
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart';
 
@@ -59,6 +61,9 @@ final _clear = <String>[];
 /// The senders that were asked to take an encryptor while they had no track. Android's WebRTC ends the app then.
 final _crashes = <String>[];
 
+/// The senders that have a track on the native side, which knows it before Dart does.
+final _withTrack = <String>{};
+
 /// How many senders with a track the offers included.
 int _offered = 0;
 
@@ -70,7 +75,6 @@ class _PeerConnection extends MockPeerConnection {
     Map<String, dynamic>? constraints,
   ]) async => _PeerConnection();
 
-  static final made = <String, RTCRtpSenderNative>{};
   final _senders = <RTCRtpSenderNative>[];
 
   /// Each offer counts as answered: with two peer connections the mock server answers none, and the SDK then holds
@@ -88,7 +92,11 @@ class _PeerConnection extends MockPeerConnection {
     if (init?.direction != rtc.TransceiverDirection.SendOnly) {
       return super.addTransceiver(track: track, kind: kind, init: init);
     }
-    final id = 'sender-${_made++}';
+    // WebRTC gives a sender the ID of its track, if no other sender of the connection has it.
+    final taken = track == null || _senders.any((sender) => sender.senderId == track.id);
+    final id = taken ? 'sender-${_made++}' : track.id!;
+    _bySender[id] = [];
+    if (track != null) _withTrack.add(id);
     final sender = RTCRtpSenderNative(
       id,
       track,
@@ -98,12 +106,27 @@ class _PeerConnection extends MockPeerConnection {
       'pc',
     );
     _senders.add(sender);
-    made[id] = sender;
     return MockRtpTransceiver(sender);
   }
 
+  /// While set, [removeTrack] answers once it is done.
+  static Future<void>? removing;
+
+  /// Other objects than the ones [addTransceiver] made, as the plugin answers.
   @override
-  Future<bool> removeTrack(rtc.RTCRtpSender sender) async => _senders.remove(sender);
+  Future<List<rtc.RTCRtpSender>> getSenders() async => [
+    for (final sender in _senders)
+      RTCRtpSenderNative(sender.senderId, sender.track, sender.dtmfSender, sender.parameters, false, 'pc'),
+  ];
+
+  @override
+  Future<bool> removeTrack(rtc.RTCRtpSender sender) async {
+    _senders.removeWhere((mine) => mine.senderId == sender.senderId);
+    _withTrack.remove(sender.senderId);
+    await removing;
+    (sender as RTCRtpSenderNative).removeTrackReference();
+    return true;
+  }
 
   @override
   Future<rtc.RTCSessionDescription> createOffer([Map<String, dynamic>? constraints]) {
@@ -148,11 +171,17 @@ void main() {
   late BaseKeyProvider keys;
   late bool canEncrypt;
 
+  /// While set, a sender that was given a track says so once it is done.
+  Future<void>? replacing;
+
   /// The senders that were turned on after they were made.
   final turnedOn = <String>[];
 
   setUp(() {
     canEncrypt = true;
+    replacing = null;
+    _PeerConnection.removing = null;
+    _withTrack.clear();
     turnedOn.clear();
     _byId.clear();
     _bySender.clear();
@@ -165,7 +194,7 @@ void main() {
       switch (call.method) {
         case 'frameCryptorFactoryCreateFrameCryptor':
           final senderId = arguments['rtpSenderId'] as String;
-          if (_PeerConnection.made[senderId]!.track == null) _crashes.add(senderId);
+          if (!_withTrack.contains(senderId)) _crashes.add(senderId);
           if (!canEncrypt) throw PlatformException(code: 'failed');
           final id = 'cryptor-${_byId.length}';
           final made = _byId[id] = _Cryptor();
@@ -184,6 +213,10 @@ void main() {
         case 'frameCryptorDispose':
           cryptor().disposed = true;
           return {'result': 'success'};
+        case 'rtpSenderReplaceTrack':
+          _withTrack.add(arguments['rtpSenderId'] as String);
+          await replacing;
+          return null;
         case 'rtpSenderSetParameters':
           final senderId = arguments['rtpSenderId'] as String;
           final encodings = (arguments['parameters'] as Map)['encodings'] as List;
@@ -286,6 +319,24 @@ void main() {
     return publication;
   }
 
+  Future<void> until(bool Function() done) async {
+    for (var i = 0; i < 400 && !done(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(done(), isTrue);
+  }
+
+  /// What the encryptor [id] says about itself.
+  Future<void> says(String id, String state) => messenger.handlePlatformMessage(
+    'FlutterWebRTC/frameCryptorEvent$id',
+    const StandardMethodCodec().encodeSuccessEnvelope({
+      'event': 'frameCryptionStateChanged',
+      'participantId': participant.identity,
+      'state': state,
+    }),
+    (_) {},
+  );
+
   Future<void> fullReconnect() async {
     final ws = container.wsConnector;
     final handlers = ws.handlers;
@@ -331,6 +382,29 @@ void main() {
     expect(_offered, greaterThan(1));
     expect(_clear, isEmpty);
     expect(_byId, hasLength(4));
+    expect(_byId.values.where((c) => !c.disposed), hasLength(2), reason: 'those of the old connection are gone');
+  });
+
+  test('a publish that a newer full reconnect takes over leaves no encryptor behind', () async {
+    await connect();
+    await publish(_AudioTrack());
+    final reconnected = container.room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 8));
+    await fullReconnect();
+    await until(() => _byId.length == 2);
+    await fullReconnect();
+    await answerTrack(0);
+    await reconnected;
+    await Future<void>.delayed(_offerWithin);
+    expect(_byId, hasLength(3));
+    expect(_byId.values.where((c) => !c.disposed).single, same(_byId.values.last));
+    expect(_clear, isEmpty);
+
+    final states = <TrackE2EEStateEvent>[];
+    final listener = container.room.createListener()..on<TrackE2EEStateEvent>(states.add);
+    addTearDown(listener.dispose);
+    await says(_byId.keys.last, 'ok');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    expect(states.single.state, E2EEState.kOk);
   });
 
   group('a muted microphone that a full reconnect publishes without a track', () {
@@ -376,15 +450,7 @@ void main() {
       expect(mic.muted, isFalse);
 
       // It belongs to the publication now: what it says is told, and it goes with it.
-      await messenger.handlePlatformMessage(
-        'FlutterWebRTC/frameCryptorEvent${_byId.keys.last}',
-        const StandardMethodCodec().encodeSuccessEnvelope({
-          'event': 'frameCryptionStateChanged',
-          'participantId': participant.identity,
-          'state': 'ok',
-        }),
-        (_) {},
-      );
+      await says(_byId.keys.last, 'ok');
       await Future<void>.delayed(const Duration(milliseconds: 5));
       final publication = participant.audioTrackPublications.single;
       expect(states.single.state, E2EEState.kOk);
@@ -407,6 +473,48 @@ void main() {
       expect(_clear, isEmpty);
       expect(_byId, hasLength(before + 1));
       expect(mic.muted, isFalse);
+    });
+
+    test('that loses its connection as it is unmuted is published again, encrypted', () async {
+      await reconnectMuted();
+      final closed = mic.sender!.senderId;
+      final replaced = Completer<void>();
+      replacing = replaced.future;
+      final unmuted = participant.setMicrophoneEnabled(true);
+      await until(() => _withTrack.contains(closed));
+      final reconnected = container.room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 8));
+      final reconnecting = fullReconnect();
+      await until(() => !_withTrack.contains(closed));
+      replaced.complete();
+      await unmuted;
+      await reconnecting;
+      await answerTrack(0);
+      await reconnected;
+      await Future<void>.delayed(_offerWithin);
+      expect(_crashes, isEmpty);
+      expect(_clear, isEmpty);
+      expect(mic.muted, isFalse);
+      expect(_isEncrypted(mic.sender!.senderId), isTrue);
+    });
+
+    test('that is unpublished as it is unmuted gets no encryptor', () async {
+      await reconnectMuted();
+      final closed = mic.sender!.senderId;
+      final replaced = Completer<void>();
+      final removed = Completer<void>();
+      replacing = replaced.future;
+      _PeerConnection.removing = removed.future;
+      final unmuted = expectLater(participant.setMicrophoneEnabled(true), throwsA(anything));
+      await until(() => _withTrack.contains(closed));
+      final unpublished = participant.removePublishedTrack(participant.audioTrackPublications.single.sid);
+      await until(() => !_withTrack.contains(closed));
+      replaced.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      removed.complete();
+      await unmuted;
+      await unpublished;
+      expect(_crashes, isEmpty);
+      expect(turnedOn, isEmpty);
     });
 
     test('muted and unmuted again keeps the encryptor it has', () async {
@@ -456,15 +564,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 1));
     }
     await Future<void>.delayed(const Duration(milliseconds: 20));
-    await messenger.handlePlatformMessage(
-      'FlutterWebRTC/frameCryptorEvent${_byId.keys.single}',
-      const StandardMethodCodec().encodeSuccessEnvelope({
-        'event': 'frameCryptionStateChanged',
-        'participantId': participant.identity,
-        'state': 'missingKey',
-      }),
-      (_) {},
-    );
+    await says(_byId.keys.single, 'missingKey');
     expect(states, isEmpty);
     final publication = await publishing;
     expect(states.single.state, E2EEState.kMissingKey);

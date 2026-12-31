@@ -59,13 +59,7 @@ class E2EEManager {
       _listener!
         ..on<LocalTrackPublishedEvent>((event) => encryptPublication(event.publication))
         ..on<LocalTrackUnpublishedEvent>((event) async {
-          for (var key in _frameCryptors.keys.toList()) {
-            if (key.keys.first == event.participant.identity && key.values.first == event.publication.sid) {
-              final frameCryptor = _frameCryptors.remove(key);
-              await frameCryptor?.setEnabled(false);
-              await frameCryptor?.dispose();
-            }
-          }
+          await _dispose(_take(event.participant.identity, event.publication.sid));
         })
         ..on<TrackSubscribedEvent>((event) async {
           final codec = event.publication.mimeType.split('/')[1];
@@ -96,13 +90,7 @@ class E2EEManager {
           };
         })
         ..on<TrackUnsubscribedEvent>((event) async {
-          for (var key in _frameCryptors.keys.toList()) {
-            if (key.keys.first == event.participant.identity && key.values.first == event.publication.sid) {
-              final frameCryptor = _frameCryptors.remove(key);
-              await frameCryptor?.setEnabled(false);
-              await frameCryptor?.dispose();
-            }
-          }
+          await _dispose(_take(event.participant.identity, event.publication.sid));
         });
       _dataPacketCryptor ??= await dataPacketCryptorFactory.createDataPacketCryptor(
         algorithm: _algorithm,
@@ -141,14 +129,17 @@ class E2EEManager {
   Future<void> encryptSender(RTCRtpSender sender, {String? videoCodec}) async {
     // no frame cryptor for AV1, as when a track is published
     if (isAV1Codec(videoCodec ?? '')) return;
-    final frameCryptor = await _addRtpSender(
-      sender: sender,
-      identity: _room!.localParticipant!.identity,
-      sid: sender.senderId,
-    );
-    frameCryptor.onFrameCryptorStateChanged = (_, state) => _statesBeforePublish[frameCryptor] = state;
-    if (kIsWeb && videoCodec != null) {
-      await frameCryptor.updateCodec(videoCodec);
+    final identity = _room!.localParticipant!.identity;
+    // A publish that a newer full reconnect took over leaves its encryptor, and WebRTC gives the sender of the same
+    // track the same ID again.
+    final left = _take(identity, sender.senderId);
+    try {
+      final frameCryptor = await _addRtpSender(sender: sender, identity: identity, sid: sender.senderId);
+      if (kIsWeb && videoCodec != null) {
+        await frameCryptor.updateCodec(videoCodec);
+      }
+    } finally {
+      await _dispose(left);
     }
   }
 
@@ -196,6 +187,25 @@ class E2EEManager {
     if (state != null) onState(frameCryptor.participantId, state);
   }
 
+  /// Lets go of the encryptor of [publication], whose connection a full reconnect replaced.
+  @internal
+  Future<void> releasePublication(LocalTrackPublication publication) =>
+      _dispose(_take(publication.participant.identity, publication.sid));
+
+  /// Takes the encryptors of a track or a sender off the list.
+  List<FrameCryptor> _take(String identity, String id) => [
+    for (final key in _frameCryptors.keys.toList())
+      if (key[identity] == id) _frameCryptors.remove(key)!,
+  ];
+
+  Future<void> _dispose(List<FrameCryptor> frameCryptors) async {
+    for (final frameCryptor in frameCryptors) {
+      _statesBeforePublish.remove(frameCryptor);
+      await frameCryptor.setEnabled(false);
+      await frameCryptor.dispose();
+    }
+  }
+
   Future<FrameCryptor> _addRtpSender({
     required RTCRtpSender sender,
     required String identity,
@@ -208,6 +218,8 @@ class E2EEManager {
       keyProvider: _keyProvider.keyProvider,
     );
     _frameCryptors[{identity: sid}] = frameCryptor;
+    // [encryptPublication] may take it over before this is done, and then it hears it.
+    frameCryptor.onFrameCryptorStateChanged = (_, state) => _statesBeforePublish[frameCryptor] = state;
     await frameCryptor.setEnabled(_enabled);
     logger.info('_addRtpSender, setKeyIndex: ${_keyProvider.getLatestIndex(identity)}');
     await frameCryptor.setKeyIndex(_keyProvider.getLatestIndex(identity));

@@ -103,6 +103,9 @@ class TestE2EEManager implements E2EEManager {
   Future<void> encryptPublication(LocalTrackPublication publication) async {}
 
   @override
+  Future<void> releasePublication(LocalTrackPublication publication) async {}
+
+  @override
   Future<rtc.EncryptedPacket> encryptData({required Uint8List data}) async {
     encryptedPayloads.add(Uint8List.fromList(data));
     final inverted = Uint8List.fromList(data.reversed.toList());
