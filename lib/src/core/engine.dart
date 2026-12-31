@@ -2417,9 +2417,16 @@ extension EngineInternalMethods on Engine {
     );
   }
 
-  /// Attaches the encryptor of an audio [sender], in a room with encryption. Before the sender is turned on.
+  /// Attaches the encryptor of an audio [sender] of [publisher], in a room with encryption. Before the sender is
+  /// turned on.
   @internal
-  Future<void> encryptSender(rtc.RTCRtpSender sender) async => _encryptorFor(null)?.call(sender);
+  Future<void> encryptSender(rtc.RTCRtpSender sender) async {
+    final encrypt = _encryptorFor(null);
+    if (encrypt == null) return;
+    final publisher = this.publisher;
+    if (publisher == null) throw UnexpectedConnectionState('publisher is closed');
+    await publisher.encryptSender(sender, encrypt);
+  }
 
   /// Attaches the encryptor of a new sender, or null in a room without encryption.
   Future<void> Function(rtc.RTCRtpSender sender)? _encryptorFor(String? videoCodec) {

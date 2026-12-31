@@ -588,7 +588,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       var didRemoveSender = false;
       if (sender != null) {
         try {
-          await room.engine.publisher?.pc.removeTrack(sender);
+          await room.engine.publisher?.removeTrack(sender);
         } catch (e) {
           logger.warning('[$objectId] rtc.removeTrack() did throw $e');
         }
@@ -606,7 +606,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
             continue;
           }
           try {
-            await room.engine.publisher?.pc.removeTrack(simulcastSender);
+            await room.engine.publisher?.removeTrack(simulcastSender);
           } catch (e) {
             logger.warning('[$objectId] rtc.removeTrack() did throw $e');
           }
@@ -727,6 +727,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   Future<LocalTrackPublication?> _rePublishTrack(LocalTrackPublication pub, int connection) async {
     // unpublished while it waited its turn
     if (!_tracksToRePublish.contains(pub)) return null;
+    await room.e2eeManager?.releasePublication(pub);
     final track = pub.track;
     // Publishing it would open the microphone. It stays unpublished, and unmuting publishes a new one.
     if (track is LocalAudioTrack && track.captureEndedByMute && !lkPlatformKeepsTurnedOffMicrophoneClosed()) {

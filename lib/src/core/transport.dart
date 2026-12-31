@@ -764,6 +764,8 @@ class Transport extends Disposable {
         logger.warning('setCodecPreferences failed: $e');
       }
     }
+    // Disposing takes the track from the sender, see [encryptSender].
+    if (isDisposed) throw UnexpectedConnectionState('publisher is closed');
     try {
       await encrypt?.call(transceiver.sender);
     } catch (_) {
@@ -773,6 +775,22 @@ class Transport extends Disposable {
     }
     return transceiver;
   });
+
+  /// Attaches the encryptor of [sender], which was added without a track and has one now.
+  ///
+  /// WebRTC reads that track to attach it, and Android's ends the app when it is gone. So nothing is awaited between
+  /// these checks and [encrypt], and [removeTrack] waits its turn. [dispose] says so before it takes the track.
+  @internal
+  Future<void> encryptSender(rtc.RTCRtpSender sender, Future<void> Function(rtc.RTCRtpSender sender) encrypt) =>
+      _offerLock.synchronized(() async {
+        if (isDisposed) throw UnexpectedConnectionState('publisher is closed');
+        if (sender.track == null) throw TrackCreateException('the sender has no track to encrypt');
+        await encrypt(sender);
+      });
+
+  /// Takes the track from [sender], but not while its encryptor is being attached.
+  @internal
+  Future<void> removeTrack(rtc.RTCRtpSender sender) => _offerLock.synchronized(() => pc.removeTrack(sender));
 
   Future<void> addIceCandidate(rtc.RTCIceCandidate candidate) async {
     if (isDisposed) {

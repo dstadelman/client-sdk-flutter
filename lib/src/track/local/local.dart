@@ -243,6 +243,7 @@ abstract class LocalTrack extends Track {
       if (sender.track == null) throw TrackCreateException('the sender did not take the new track');
       // On without its encryptor, it would send in the clear.
       if (closed.encrypt case final encrypt?) {
+        if (closed.isReplaced()) throw TrackCreateException('the connection of the sender was replaced');
         await encrypt();
         closedSender = (sender: sender, isReplaced: closed.isReplaced, encrypt: null);
       }
