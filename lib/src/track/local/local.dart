@@ -178,9 +178,10 @@ abstract class LocalTrack extends Track {
 
   /// The sender this track was published with while [captureEndedByMute]. It is turned off, and [unmute] turns it on
   /// once it has a media track: WebRTC opens the microphone for a sender that is on, even without a track.
-  /// `isReplaced` says whether a full reconnect replaced its connection.
+  /// `isReplaced` says whether a full reconnect replaced its connection. `encrypt` attaches its encryptor, which needs
+  /// the media track too. It is null once that is done.
   @internal
-  ({rtc.RTCRtpSender sender, bool Function() isReplaced})? closedSender;
+  ({rtc.RTCRtpSender sender, bool Function() isReplaced, Future<void> Function()? encrypt})? closedSender;
 
   TrackProcessor? _processor;
 
@@ -240,6 +241,11 @@ abstract class LocalTrack extends Track {
       final sender = closed.sender;
       // On without the track, it would send what the microphone hears and no mute would reach it.
       if (sender.track == null) throw TrackCreateException('the sender did not take the new track');
+      // On without its encryptor, it would send in the clear.
+      if (closed.encrypt case final encrypt?) {
+        await encrypt();
+        closedSender = (sender: sender, isReplaced: closed.isReplaced, encrypt: null);
+      }
       final parameters = sender.parameters;
       for (final encoding in parameters.encodings ?? const <rtc.RTCRtpEncoding>[]) {
         encoding.active = true;

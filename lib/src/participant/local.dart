@@ -194,7 +194,11 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
           encodings,
           withoutMedia: true,
         );
-        track.closedSender = (sender: track.sender!, isReplaced: () => _replaced(publishedOn));
+        track.closedSender = (
+          sender: track.sender!,
+          isReplaced: () => _replaced(publishedOn),
+          encrypt: () => _encryptClosed(track),
+        );
       } else {
         // Start capture before signaling so create-time audio processing failures
         // abort publish without creating a server-side publication.
@@ -282,6 +286,14 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       }
       rethrow;
     }
+  }
+
+  /// Encrypts the sender of [track], which was published without a media track and has one now.
+  Future<void> _encryptClosed(LocalAudioTrack track) async {
+    await room.engine.encryptSender(track.sender!);
+    // Not there yet while it is being published: its event comes, and does this.
+    final publication = audioTrackPublications.firstWhereOrNull((pub) => identical(pub.track, track));
+    if (publication != null) await room.e2eeManager?.encryptPublication(publication);
   }
 
   /// Publish a [LocalVideoTrack] to the [Room].
