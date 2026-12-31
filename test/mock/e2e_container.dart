@@ -276,7 +276,10 @@ class E2EContainer {
     int? localClientProtocol,
     lk_models.ClientConfiguration? clientConfiguration,
   ) {
-    if (localClientProtocol == null && clientConfiguration == null && serverInfo == null) {
+    if (localClientProtocol == null &&
+        clientConfiguration == null &&
+        serverInfo == null &&
+        enabledPublishCodecs == null) {
       return joinResponse;
     }
     final localInfo = localParticipantData.deepCopy();
@@ -293,8 +296,12 @@ class E2EContainer {
     if (clientConfiguration != null) {
       join.clientConfiguration = clientConfiguration;
     }
+    join.enabledPublishCodecs.addAll(enabledPublishCodecs ?? const []);
     return lk_rtc.SignalResponse(join: join);
   }
+
+  /// The codecs that the join responses [answerJoin] sends let this device publish, when set.
+  List<lk_models.Codec>? enabledPublishCodecs;
 
   /// The server info of the join responses [answerJoin] sends, when set.
   lk_models.ServerInfo? serverInfo;

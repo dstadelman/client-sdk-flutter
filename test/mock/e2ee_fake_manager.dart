@@ -97,6 +97,9 @@ class TestE2EEManager implements E2EEManager {
   bool get isDataChannelEncryptionEnabled => _enabled && _dcEncryptionEnabled;
 
   @override
+  Future<void> encryptSender(rtc.RTCRtpSender sender, {String? videoCodec}) async {}
+
+  @override
   Future<rtc.EncryptedPacket> encryptData({required Uint8List data}) async {
     encryptedPayloads.add(Uint8List.fromList(data));
     final inverted = Uint8List.fromList(data.reversed.toList());

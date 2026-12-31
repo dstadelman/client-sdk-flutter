@@ -16,6 +16,7 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 
+import 'package:collection/collection.dart' show IterableExtension;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:meta/meta.dart';
 
@@ -31,7 +32,13 @@ import 'options.dart';
 
 class E2EEManager {
   Room? _room;
+
+  /// By the identity of a participant and the sid of a track, or the ID of the sender while the track is not
+  /// published yet.
   final Map<Map<String, String>, FrameCryptor> _frameCryptors = {};
+
+  /// What the encryptor of a sender last reported before its track was published.
+  final Map<FrameCryptor, FrameCryptorState> _statesBeforePublish = {};
   final BaseKeyProvider _keyProvider;
   final Algorithm _algorithm = Algorithm.kAesGcm;
   DataPacketCryptor? _dataPacketCryptor;
@@ -55,15 +62,24 @@ class E2EEManager {
             // no need to setup frame cryptor
             return;
           }
-          final frameCryptor = await _addRtpSender(
-            sender: event.publication.track!.sender!,
-            identity: event.participant.identity,
-            sid: event.publication.sid,
-          );
-          if (kIsWeb && event.publication.track!.codec != null) {
-            await frameCryptor.updateCodec(event.publication.track!.codec!);
+          final sender = event.publication.track!.sender!;
+          final key = _frameCryptors.keys.firstWhereOrNull((key) => key[event.participant.identity] == sender.senderId);
+          final FrameCryptor frameCryptor;
+          if (key != null) {
+            // [encryptSender] attached it before the track had a sid.
+            frameCryptor = _frameCryptors.remove(key)!;
+            _frameCryptors[{event.participant.identity: event.publication.sid}] = frameCryptor;
+          } else {
+            frameCryptor = await _addRtpSender(
+              sender: sender,
+              identity: event.participant.identity,
+              sid: event.publication.sid,
+            );
+            if (kIsWeb && event.publication.track!.codec != null) {
+              await frameCryptor.updateCodec(event.publication.track!.codec!);
+            }
           }
-          frameCryptor.onFrameCryptorStateChanged = (trackId, state) {
+          void onState(String trackId, FrameCryptorState state) {
             if (kDebugMode) {
               print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
             }
@@ -75,7 +91,11 @@ class E2EEManager {
                 state: _e2eeStateFromFrameCryptoState(state),
               ),
             );
-          };
+          }
+
+          frameCryptor.onFrameCryptorStateChanged = onState;
+          final state = _statesBeforePublish.remove(frameCryptor);
+          if (state != null) onState(frameCryptor.participantId, state);
         })
         ..on<LocalTrackUnpublishedEvent>((event) async {
           for (var key in _frameCryptors.keys.toList()) {
@@ -148,9 +168,27 @@ class E2EEManager {
       await frameCryptor.dispose();
     }
     _frameCryptors.clear();
+    _statesBeforePublish.clear();
 
     await _dataPacketCryptor?.dispose();
     _dataPacketCryptor = null;
+  }
+
+  /// Encrypts what [sender] sends, from the first frame on: called before an offer includes it. Attached only once
+  /// its track is published, the encryptor would miss what is sent from the answer to that offer until then.
+  @internal
+  Future<void> encryptSender(RTCRtpSender sender, {String? videoCodec}) async {
+    // no frame cryptor for AV1, as when a track is published
+    if (isAV1Codec(videoCodec ?? '')) return;
+    final frameCryptor = await _addRtpSender(
+      sender: sender,
+      identity: _room!.localParticipant!.identity,
+      sid: sender.senderId,
+    );
+    frameCryptor.onFrameCryptorStateChanged = (_, state) => _statesBeforePublish[frameCryptor] = state;
+    if (kIsWeb && videoCodec != null) {
+      await frameCryptor.updateCodec(videoCodec);
+    }
   }
 
   Future<FrameCryptor> _addRtpSender({

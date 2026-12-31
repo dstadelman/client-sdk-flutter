@@ -742,12 +742,16 @@ class Transport extends Disposable {
   /// Adds a transceiver and applies [codecPreferences] to it before any offer can include it. An
   /// offer created in between would carry the default codec order, and on iOS and macOS, where a
   /// transceiver is found by its mid, the preferences would then miss it.
+  ///
+  /// [encrypt] attaches the encryptor of its sender, also before any offer: WebRTC sends nothing for
+  /// a sender until an offer with it is answered. If that fails, nothing is sent for it at all.
   @internal
   Future<rtc.RTCRtpTransceiver> addTransceiver({
     required rtc.MediaStreamTrack? track,
     required rtc.RTCRtpMediaType kind,
     required rtc.RTCRtpTransceiverInit init,
     List<rtc.RTCRtpCodecCapability>? codecPreferences,
+    Future<void> Function(rtc.RTCRtpSender sender)? encrypt,
   }) => _offerLock.synchronized(() async {
     if (isDisposed) throw UnexpectedConnectionState('publisher is closed');
     final transceiver = track == null
@@ -759,6 +763,13 @@ class Transport extends Disposable {
       } catch (e) {
         logger.warning('setCodecPreferences failed: $e');
       }
+    }
+    try {
+      await encrypt?.call(transceiver.sender);
+    } catch (_) {
+      // The transceiver is in the next offer, whatever happens to this publish.
+      await pc.removeTrack(transceiver.sender);
+      rethrow;
     }
     return transceiver;
   });
