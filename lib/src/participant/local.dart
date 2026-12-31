@@ -238,20 +238,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       } else {
         trackInfo = await room.engine.addTrack(req, connection: connection);
 
-        if (!closed) {
-          final transceiverInit = rtc.RTCRtpTransceiverInit(
-            direction: rtc.TransceiverDirection.SendOnly,
-            sendEncodings: encodings,
-          );
-          // addTransceiver cannot pass in a kind parameter due to a bug in flutter-webrtc (web)
-          track.transceiver = await room.engine.publisher?.pc.addTransceiver(
-            track: track.mediaStreamTrack,
-            kind: rtc.RTCRtpMediaType.RTCRtpMediaTypeAudio,
-            init: transceiverInit,
-          );
-        }
-
-        await room.engine.negotiate();
+        await negotiate(publishOptions);
       }
 
       logger.fine('publishAudioTrack engine.addTrack response: ${trackInfo}');

@@ -2412,7 +2412,15 @@ extension EngineInternalMethods on Engine {
           : rtc.RTCRtpMediaType.RTCRtpMediaTypeAudio,
       init: transceiverInit,
       codecPreferences: codecPreferences,
+      encrypt: _encryptorFor(videoCodec),
     );
+  }
+
+  /// Attaches the encryptor of a new sender, or null in a room without encryption.
+  Future<void> Function(rtc.RTCRtpSender sender)? _encryptorFor(String? videoCodec) {
+    final manager = _e2eeManager;
+    if (manager == null || roomOptions.lkEncryptionType == lk_models.Encryption_Type.NONE) return null;
+    return (sender) => manager.encryptSender(sender, videoCodec: videoCodec);
   }
 
   @internal
@@ -2442,6 +2450,7 @@ extension EngineInternalMethods on Engine {
       kind: rtc.RTCRtpMediaType.RTCRtpMediaTypeVideo,
       init: transceiverInit,
       codecPreferences: await preferredCodecs('video', videoCodec, removeFlexFec: !roomOptions.enableFlexFec),
+      encrypt: _encryptorFor(videoCodec),
     );
     return transceiver.sender;
   }
