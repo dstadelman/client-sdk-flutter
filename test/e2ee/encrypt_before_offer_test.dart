@@ -53,8 +53,11 @@ class _Cryptor {
 final _byId = <String, _Cryptor>{};
 final _bySender = <String, List<_Cryptor>>{};
 
-/// The senders that an offer included while they would send in the clear.
+/// The senders that were on without an encryptor, when an offer included them or when they were turned on.
 final _clear = <String>[];
+
+/// The senders that were asked to take an encryptor while they had no track. Android's WebRTC ends the app then.
+final _crashes = <String>[];
 
 /// How many senders with a track the offers included.
 int _offered = 0;
@@ -67,6 +70,7 @@ class _PeerConnection extends MockPeerConnection {
     Map<String, dynamic>? constraints,
   ]) async => _PeerConnection();
 
+  static final made = <String, RTCRtpSenderNative>{};
   final _senders = <RTCRtpSenderNative>[];
 
   /// Each offer counts as answered: with two peer connections the mock server answers none, and the SDK then holds
@@ -94,6 +98,7 @@ class _PeerConnection extends MockPeerConnection {
       'pc',
     );
     _senders.add(sender);
+    made[id] = sender;
     return MockRtpTransceiver(sender);
   }
 
@@ -104,11 +109,14 @@ class _PeerConnection extends MockPeerConnection {
   Future<rtc.RTCSessionDescription> createOffer([Map<String, dynamic>? constraints]) {
     for (final sender in _senders) {
       _offered++;
-      if (!(_bySender[sender.senderId] ?? []).any((c) => c.encrypts)) _clear.add(sender.senderId);
+      final isOn = sender.parameters.encodings?.any((encoding) => encoding.active) ?? true;
+      if (isOn && !_isEncrypted(sender.senderId)) _clear.add(sender.senderId);
     }
     return super.createOffer(constraints);
   }
 }
+
+bool _isEncrypted(String senderId) => (_bySender[senderId] ?? []).any((c) => c.encrypts);
 
 class _AudioTrack extends LocalAudioTrack {
   _AudioTrack()
@@ -140,21 +148,28 @@ void main() {
   late BaseKeyProvider keys;
   late bool canEncrypt;
 
+  /// The senders that were turned on after they were made.
+  final turnedOn = <String>[];
+
   setUp(() {
     canEncrypt = true;
+    turnedOn.clear();
     _byId.clear();
     _bySender.clear();
     _clear.clear();
+    _crashes.clear();
     _offered = 0;
     messenger.setMockMethodCallHandler(webrtcChannel, (call) async {
       final arguments = call.arguments as Map<dynamic, dynamic>? ?? const {};
       _Cryptor cryptor() => _byId[arguments['frameCryptorId']]!;
       switch (call.method) {
         case 'frameCryptorFactoryCreateFrameCryptor':
+          final senderId = arguments['rtpSenderId'] as String;
+          if (_PeerConnection.made[senderId]!.track == null) _crashes.add(senderId);
           if (!canEncrypt) throw PlatformException(code: 'failed');
           final id = 'cryptor-${_byId.length}';
           final made = _byId[id] = _Cryptor();
-          (_bySender[arguments['rtpSenderId'] as String] ??= []).add(made);
+          (_bySender[senderId] ??= []).add(made);
           messenger.setMockStreamHandler(
             EventChannel('FlutterWebRTC/frameCryptorEvent$id'),
             MockStreamHandler.inline(onListen: (_, _) {}),
@@ -169,6 +184,22 @@ void main() {
         case 'frameCryptorDispose':
           cryptor().disposed = true;
           return {'result': 'success'};
+        case 'rtpSenderSetParameters':
+          final senderId = arguments['rtpSenderId'] as String;
+          final encodings = (arguments['parameters'] as Map)['encodings'] as List;
+          if (encodings.any((encoding) => (encoding as Map)['active'] == true)) {
+            turnedOn.add(senderId);
+            if (!_isEncrypted(senderId)) _clear.add(senderId);
+          }
+          return {'result': true};
+        case 'getUserMedia':
+          return <String, dynamic>{
+            'streamId': 'opened-again',
+            'audioTracks': [
+              <String, dynamic>{'id': 'mic-again', 'label': 'mic', 'kind': 'audio', 'enabled': true},
+            ],
+            'videoTracks': <dynamic>[],
+          };
         case 'createDataPacketCryptor':
           return {'dataCryptorId': 'data'};
         case 'getRtpReceiverCapabilities':
@@ -235,6 +266,7 @@ void main() {
             sid: 'TR_${request.type.name}',
             type: request.type,
             source: request.source,
+            muted: request.muted,
             encryption: request.encryption,
           ),
         ),
@@ -301,20 +333,92 @@ void main() {
     expect(_byId, hasLength(4));
   });
 
-  test('a muted microphone that a full reconnect publishes without a track is encrypted too', () async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    await connect();
-    await publish(_AudioTrack());
-    await participant.setMicrophoneEnabled(false);
-    _offered = 0;
-    final reconnected = container.room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 5));
-    await fullReconnect();
-    await answerTrack(0);
-    await reconnected;
-    await Future<void>.delayed(_offerWithin);
-    expect(_offered, greaterThan(0));
-    expect(_clear, isEmpty);
-    debugDefaultTargetPlatformOverride = null;
+  group('a muted microphone that a full reconnect publishes without a track', () {
+    /// How many encryptors there were before.
+    late int before;
+    late LocalAudioTrack mic;
+
+    Future<void> reconnectMuted() async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      await connect();
+      mic = _AudioTrack();
+      await publish(mic);
+      await participant.setMicrophoneEnabled(false);
+      _offered = 0;
+      before = _byId.length;
+      final reconnected = container.room.events.waitFor<RoomReconnectedEvent>(duration: const Duration(seconds: 5));
+      await fullReconnect();
+      await answerTrack(0);
+      await reconnected;
+      await Future<void>.delayed(_offerWithin);
+    }
+
+    test('is off, and gets no encryptor yet', () async {
+      await reconnectMuted();
+      expect(_offered, greaterThan(0));
+      expect(_clear, isEmpty);
+      expect(_crashes, isEmpty);
+      expect(_byId, hasLength(before));
+    });
+
+    test('is encrypted before unmuting turns it on', () async {
+      await reconnectMuted();
+      final states = <TrackE2EEStateEvent>[];
+      final listener = container.room.createListener()..on<TrackE2EEStateEvent>(states.add);
+      addTearDown(listener.dispose);
+
+      await participant.setMicrophoneEnabled(true);
+
+      expect(turnedOn, hasLength(1));
+      expect(_clear, isEmpty);
+      expect(_crashes, isEmpty);
+      expect(_byId, hasLength(before + 1));
+      expect(mic.muted, isFalse);
+
+      // It belongs to the publication now: what it says is told, and it goes with it.
+      await messenger.handlePlatformMessage(
+        'FlutterWebRTC/frameCryptorEvent${_byId.keys.last}',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'event': 'frameCryptionStateChanged',
+          'participantId': participant.identity,
+          'state': 'ok',
+        }),
+        (_) {},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final publication = participant.audioTrackPublications.single;
+      expect(states.single.state, E2EEState.kOk);
+      expect(states.single.publication, publication);
+      await participant.removePublishedTrack(publication.sid);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(_byId.values.last.disposed, isTrue);
+    });
+
+    test('stays off when it can’t be encrypted, and the next unmute turns it on', () async {
+      await reconnectMuted();
+      canEncrypt = false;
+      await expectLater(participant.setMicrophoneEnabled(true), throwsA(anything));
+      expect(turnedOn, isEmpty);
+      expect(mic.muted, isTrue);
+
+      canEncrypt = true;
+      await participant.setMicrophoneEnabled(true);
+      expect(turnedOn, hasLength(1));
+      expect(_clear, isEmpty);
+      expect(_byId, hasLength(before + 1));
+      expect(mic.muted, isFalse);
+    });
+
+    test('muted and unmuted again keeps the encryptor it has', () async {
+      await reconnectMuted();
+      await participant.setMicrophoneEnabled(true);
+      await participant.setMicrophoneEnabled(false);
+      await participant.setMicrophoneEnabled(true);
+      expect(_byId, hasLength(before + 1));
+      expect(_byId.values.last.encrypts, isTrue);
+      expect(_clear, isEmpty);
+      expect(_crashes, isEmpty);
+    });
   });
 
   test('what can’t be encrypted is not published, and not offered later either', () async {

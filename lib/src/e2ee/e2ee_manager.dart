@@ -25,6 +25,7 @@ import '../events.dart';
 import '../extensions.dart';
 import '../logger.dart';
 import '../managers/event.dart';
+import '../publication/local.dart';
 import '../utils.dart';
 import 'events.dart';
 import 'key_provider.dart';
@@ -56,47 +57,7 @@ class E2EEManager {
       _room = room;
       _listener = _room!.createListener();
       _listener!
-        ..on<LocalTrackPublishedEvent>((event) async {
-          if (event.publication.encryptionType == EncryptionType.kNone ||
-              isAV1Codec(event.publication.track?.codec ?? '')) {
-            // no need to setup frame cryptor
-            return;
-          }
-          final sender = event.publication.track!.sender!;
-          final key = _frameCryptors.keys.firstWhereOrNull((key) => key[event.participant.identity] == sender.senderId);
-          final FrameCryptor frameCryptor;
-          if (key != null) {
-            // [encryptSender] attached it before the track had a sid.
-            frameCryptor = _frameCryptors.remove(key)!;
-            _frameCryptors[{event.participant.identity: event.publication.sid}] = frameCryptor;
-          } else {
-            frameCryptor = await _addRtpSender(
-              sender: sender,
-              identity: event.participant.identity,
-              sid: event.publication.sid,
-            );
-            if (kIsWeb && event.publication.track!.codec != null) {
-              await frameCryptor.updateCodec(event.publication.track!.codec!);
-            }
-          }
-          void onState(String trackId, FrameCryptorState state) {
-            if (kDebugMode) {
-              print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
-            }
-            final participant = event.participant;
-            [event.participant.events, participant.room.events].emit(
-              TrackE2EEStateEvent(
-                participant: participant,
-                publication: event.publication,
-                state: _e2eeStateFromFrameCryptoState(state),
-              ),
-            );
-          }
-
-          frameCryptor.onFrameCryptorStateChanged = onState;
-          final state = _statesBeforePublish.remove(frameCryptor);
-          if (state != null) onState(frameCryptor.participantId, state);
-        })
+        ..on<LocalTrackPublishedEvent>((event) => encryptPublication(event.publication))
         ..on<LocalTrackUnpublishedEvent>((event) async {
           for (var key in _frameCryptors.keys.toList()) {
             if (key.keys.first == event.participant.identity && key.values.first == event.publication.sid) {
@@ -189,6 +150,50 @@ class E2EEManager {
     if (kIsWeb && videoCodec != null) {
       await frameCryptor.updateCodec(videoCodec);
     }
+  }
+
+  /// Takes over the encryptor that [encryptSender] attached before the track of [publication] had a sid, or attaches
+  /// one, and tells what it reports.
+  @internal
+  Future<void> encryptPublication(LocalTrackPublication publication) async {
+    final participant = publication.participant;
+    final track = publication.track!;
+    if (publication.encryptionType == EncryptionType.kNone || isAV1Codec(track.codec ?? '')) {
+      // no need to setup frame cryptor
+      return;
+    }
+    final sender = track.sender!;
+    final key = _frameCryptors.keys.firstWhereOrNull((key) => key[participant.identity] == sender.senderId);
+    final FrameCryptor frameCryptor;
+    if (key != null) {
+      frameCryptor = _frameCryptors.remove(key)!;
+      _frameCryptors[{participant.identity: publication.sid}] = frameCryptor;
+    } else {
+      // Turned off, and without the media track that an encryptor needs. Unmuting attaches it.
+      if (track.closedSender != null) return;
+      // Unmuting did, before the event that the track is published came.
+      if (_frameCryptors.keys.any((key) => key[participant.identity] == publication.sid)) return;
+      frameCryptor = await _addRtpSender(sender: sender, identity: participant.identity, sid: publication.sid);
+      if (kIsWeb && track.codec != null) {
+        await frameCryptor.updateCodec(track.codec!);
+      }
+    }
+    void onState(String trackId, FrameCryptorState state) {
+      if (kDebugMode) {
+        print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
+      }
+      [participant.events, participant.room.events].emit(
+        TrackE2EEStateEvent(
+          participant: participant,
+          publication: publication,
+          state: _e2eeStateFromFrameCryptoState(state),
+        ),
+      );
+    }
+
+    frameCryptor.onFrameCryptorStateChanged = onState;
+    final state = _statesBeforePublish.remove(frameCryptor);
+    if (state != null) onState(frameCryptor.participantId, state);
   }
 
   Future<FrameCryptor> _addRtpSender({

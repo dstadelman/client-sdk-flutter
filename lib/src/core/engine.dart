@@ -2381,7 +2381,8 @@ extension EnginePrivateMethods on Engine {
 }
 
 extension EngineInternalMethods on Engine {
-  /// Adds a transceiver that sends [track], [withoutMedia] with a sender that has no media track yet.
+  /// Adds a transceiver that sends [track], [withoutMedia] with a sender that has no media track yet. WebRTC can't
+  /// attach an encryptor to that one: Android's ends the app. [encryptSender] does once it has its track.
   @internal
   Future<rtc.RTCRtpTransceiver> createTransceiverRTCRtpSender(
     LocalTrack track,
@@ -2412,9 +2413,13 @@ extension EngineInternalMethods on Engine {
           : rtc.RTCRtpMediaType.RTCRtpMediaTypeAudio,
       init: transceiverInit,
       codecPreferences: codecPreferences,
-      encrypt: _encryptorFor(videoCodec),
+      encrypt: withoutMedia ? null : _encryptorFor(videoCodec),
     );
   }
+
+  /// Attaches the encryptor of an audio [sender], in a room with encryption. Before the sender is turned on.
+  @internal
+  Future<void> encryptSender(rtc.RTCRtpSender sender) async => _encryptorFor(null)?.call(sender);
 
   /// Attaches the encryptor of a new sender, or null in a room without encryption.
   Future<void> Function(rtc.RTCRtpSender sender)? _encryptorFor(String? videoCodec) {
